@@ -664,8 +664,8 @@ def _require_api_key(scope: _EnvScope) -> str:
     if not scope.api_key:
         click.echo(
             # Capitalised to match its sibling ("Error: No project ID ...").
-            "Error: No API key. Run `papayya login` to paste one, or set "
-            f"PAPAYYA_API_KEY (mint a key in the dashboard at {DEFAULT_DASHBOARD_URL}).",
+            "Error: No API key. Run `papayya login` to connect this terminal, "
+            f"or set PAPAYYA_API_KEY (mint a key in the dashboard at {DEFAULT_DASHBOARD_URL}).",
             err=True,
         )
         sys.exit(1)
@@ -727,29 +727,144 @@ def main(ctx: click.Context, api_key: str | None, base_url: str, env: str | None
 @main.command()
 def signup() -> None:
     """Create your Papayya account (in the dashboard)."""
-    # Account creation and key issuance live in the dashboard, not the CLI —
-    # the CLI only consumes an API key you mint there. See `papayya login`.
+    # Account creation lives in the dashboard, not the CLI. Key issuance no
+    # longer does either — `papayya login` mints its own through the device
+    # flow, so there is nothing left here for the user to copy.
     click.echo("Create your Papayya account in the dashboard:")
     click.echo(f"  {DEFAULT_DASHBOARD_URL}/register")
     click.echo("")
-    click.echo("Then create a project + API key there and connect the CLI:")
-    click.echo("  papayya login            # paste your API key")
-    click.echo("  # or: export PAPAYYA_API_KEY=pk_...")
+    click.echo("Then connect this terminal:")
+    click.echo("  papayya login            # approve a code in your browser")
+    click.echo("  # CI, or no browser: export PAPAYYA_API_KEY=cpk_...")
+
+
+# The device-authorization handshake. Named here so the command below reads as
+# a sequence of steps and not as protocol.
+_DEVICE_POLL_INTERVAL = 5.0
+_DEVICE_POLL_MAX = 15 * 60
+
+
+def _client_name() -> str:
+    """What the approval screen calls this terminal.
+
+    The person approving has one question — "is this me?" — and the only
+    evidence we can give them is the machine name and the version asking.
+    """
+    import platform
+    from importlib.metadata import PackageNotFoundError, version as dist_version
+
+    # The INSTALLED DISTRIBUTION's version, which is what `--version` reports.
+    # `papayya.__version__` does not exist — the first draft read it, and every
+    # approval screen said "papayya CLI unknown on <host>", degrading the one
+    # line the person approving is meant to recognise. Found by reading a key
+    # name in the database, not by any test.
+    try:
+        v = dist_version("papayya")
+    except PackageNotFoundError:  # running from a source checkout
+        v = "dev"
+    host = platform.node() or "an unnamed machine"
+    return f"papayya CLI {v} on {host}"
+
+
+def _open_browser(url: str) -> bool:
+    """Best-effort. Returns whether anything was launched."""
+    import webbrowser
+
+    try:
+        # Suppress the "text-mode browser takes over the terminal" case: a CLI
+        # that replaces the user's shell with lynx has not helped them.
+        return webbrowser.get().open(url, new=2)
+    except Exception:
+        return False
+
+
+class _LoginFailed(Exception):
+    """A login that ended for a reason the user can act on."""
+
+
+def _device_login(api: APIClient, open_browser: bool) -> dict[str, Any]:
+    """Run the handshake and return the approved key + project.
+
+    THE TERMINAL NEVER HOLDS A SECRET IT DID NOT EARN. The code printed here
+    is the short half; the long half stays in this process and is what the
+    poll presents. The API key exists in exactly one response and is written
+    straight to the config file — never displayed, never on a clipboard.
+    """
+    started = api.device_start(_client_name())
+    user_code = started["user_code"]
+    verify = started.get("verification_uri") or f"{DEFAULT_DASHBOARD_URL}/device"
+    verify_complete = started.get("verification_uri_complete") or verify
+    interval = float(started.get("interval") or _DEVICE_POLL_INTERVAL)
+    expires_in = float(started.get("expires_in") or _DEVICE_POLL_MAX)
+
+    click.echo("")
+    click.echo(f"  Visit {verify} and enter {click.style(user_code, bold=True)}")
+    click.echo("")
+
+    if open_browser and _open_browser(verify_complete):
+        click.echo("  (opening your browser…)")
+    click.echo("  Waiting for you to approve it…")
+
+    deadline = time.monotonic() + expires_in
+    while True:
+        time.sleep(interval)
+        if time.monotonic() > deadline:
+            raise _LoginFailed(
+                "That code expired before it was approved. Run `papayya login` again."
+            )
+        try:
+            result = api.device_poll(started["device_code"])
+        except PapayyaAPIError as e:
+            if e.status == 404:
+                raise _LoginFailed(
+                    "The control plane forgot this login. Run `papayya login` again."
+                ) from e
+            # 429 and the transient statuses are already retried inside
+            # _request; anything left is worth showing rather than swallowing
+            # into a spinner that never ends.
+            raise
+
+        status = result.get("status")
+        if status == "approved":
+            return result
+        if status == "pending":
+            # The server owns the cadence — it is the one being polled.
+            interval = float(result.get("interval") or interval)
+            continue
+        if status == "denied":
+            raise _LoginFailed(
+                "That login was rejected in the browser. Nothing was connected."
+            )
+        if status == "redeemed":
+            raise _LoginFailed(
+                "That code was already used by another terminal. Run `papayya login` again."
+            )
+        if status == "expired":
+            raise _LoginFailed(
+                "That code expired before it was approved. Run `papayya login` again."
+            )
+        raise _LoginFailed(f"Unexpected response from the control plane: {status!r}")
 
 
 @main.command()
 @click.option("--key", "key", default=None,
-              help="API key from the dashboard. Prompted (hidden) if omitted.")
+              help="Skip the browser and use an API key you already hold (CI, or a machine with no browser).")
 @click.option("--project-id", "project_id_opt", default=None,
               help="Project the key belongs to. Auto-resolved when the account has one project.")
+@click.option("--no-browser", is_flag=True, default=False,
+              help="Print the code instead of opening a browser.")
 @click.pass_context
-def login(ctx: click.Context, key: str | None, project_id_opt: str | None) -> None:
-    """Connect the CLI by pasting an API key from the dashboard.
+def login(ctx: click.Context, key: str | None, project_id_opt: str | None,
+          no_browser: bool) -> None:
+    """Connect this terminal to your Papayya account.
 
-    Sign up and mint a key at the dashboard (Project → API keys), then run
-    `papayya login` and paste it — account creation lives in the dashboard,
-    not the CLI. Setting PAPAYYA_API_KEY works too and skips this entirely.
-    Pass `--env <name>` (global flag) to connect a specific env.
+    Prints a short code, you approve it in the browser, and the CLI is
+    connected — no key to copy and no secret on your clipboard. The key it
+    ends up with is a normal project key: it shows up in the dashboard under
+    this machine's name, and revoking it there disconnects this terminal.
+
+    For CI and machines with no browser, `--key` still takes a key you minted
+    yourself, and PAPAYYA_API_KEY still skips the CLI entirely.
     """
     # NOT _env_scope: login is the command that WRITES an env, so it cannot
     # read its credentials from the env it is about to create. It reads the
@@ -767,7 +882,41 @@ def login(ctx: click.Context, key: str | None, project_id_opt: str | None) -> No
     if not explicit_base:
         base_url = _env_config(cfg_now, target_env_guess).get("base_url") or base_url
 
-    api_key = (key or click.prompt("Paste your Papayya API key", hide_input=True) or "").strip()
+    approved_project: str | None = None
+    api_key = (key or "").strip()
+
+    if not api_key:
+        # THE DEVICE FLOW IS THE DEFAULT PATH, and its failures are the ones a
+        # first-time user hits. Every one of them below ends in a sentence
+        # naming the next command to run.
+        opener = APIClient(APIConfig(base_url=base_url))
+        try:
+            result = _device_login(opener, open_browser=not no_browser)
+        except _LoginFailed as e:
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
+        except KeyboardInterrupt:
+            click.echo("\nCancelled. Nothing was connected.", err=True)
+            sys.exit(1)
+        except PapayyaAPIError as e:
+            if e.status == 404:
+                # A control plane that predates the device flow. Fall back to
+                # the paste rather than telling the user their server is wrong.
+                click.echo(
+                    "Notice: this control plane doesn't support browser login yet — "
+                    "paste a key instead.",
+                    err=True,
+                )
+                api_key = (click.prompt("Paste your Papayya API key", hide_input=True) or "").strip()
+            else:
+                click.echo(f"Error: could not reach {base_url}: {e}", err=True)
+                sys.exit(1)
+        else:
+            api_key = result["api_key"]
+            approved_project = result.get("project_id")
+        finally:
+            opener.close()
+
     if not api_key:
         click.echo(
             f"Error: no API key provided. Create one at {DEFAULT_DASHBOARD_URL} "
@@ -800,6 +949,9 @@ def login(ctx: click.Context, key: str | None, project_id_opt: str | None) -> No
             sys.exit(1)
 
         project_ids = [p["id"] for p in projects]
+        # The browser already answered "which project" — that IS the approval.
+        # It only loses to an explicit --project-id, and only when the two
+        # agree; disagreement is reported rather than silently resolved.
         if project_id_opt:
             if project_id_opt not in project_ids:
                 click.echo(
@@ -808,7 +960,17 @@ def login(ctx: click.Context, key: str | None, project_id_opt: str | None) -> No
                     err=True,
                 )
                 sys.exit(1)
+            if approved_project and approved_project != project_id_opt:
+                click.echo(
+                    f"Error: --project-id says '{project_id_opt}' but the browser "
+                    f"approved '{approved_project}'.\n"
+                    "  Re-run without --project-id, or approve the project you meant.",
+                    err=True,
+                )
+                sys.exit(1)
             project_id = project_id_opt
+        elif approved_project:
+            project_id = approved_project
         elif len(projects) == 1:
             project_id = project_ids[0]
         else:
@@ -827,10 +989,14 @@ def login(ctx: click.Context, key: str | None, project_id_opt: str | None) -> No
         })
         cfg["current_env"] = target_env
         _save_cli_config(cfg)
-        click.echo(f"✓ Connected! Config saved to {_CONFIG_FILE}")
+        click.echo("")
+        click.echo("  Congratulations! You are now signed in.")
+        click.echo("")
         click.echo(f"  Env: {target_env}")
         click.echo(f"  Project: {project_id}")
-        click.echo("\nNext: papayya deploy")
+        click.echo(f"  Config: {_CONFIG_FILE}")
+        click.echo("")
+        click.echo("Next: papayya deploy")
     finally:
         api.close()
 

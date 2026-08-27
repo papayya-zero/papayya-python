@@ -45,7 +45,12 @@ _TRANSIENT_STATUS = frozenset({429, 502, 503, 504})
 
 @dataclass
 class APIConfig:
-    api_key: str
+    # Empty is legal, and means exactly one thing: the caller is on the
+    # unauthenticated surface. `papayya login` starts a device authorization
+    # before it holds any credential at all, and the alternative — a second
+    # HTTP client for two endpoints — would have its own base_url resolution,
+    # its own retry policy and its own timeout to keep in step with this one.
+    api_key: str = ""
     base_url: str = DEFAULT_BASE_URL
     timeout: float = 30.0
 
@@ -95,8 +100,13 @@ class APIClient:
         headers: dict[str, str] = {
             "Accept": "application/json",
         }
-        # API keys (cpk_...) use X-Api-Key header; JWTs use Authorization: Bearer
-        if config.api_key.startswith("cpk_"):
+        # API keys (cpk_...) use X-Api-Key header; JWTs use Authorization: Bearer.
+        # No key sends neither — `Authorization: Bearer ` on an unauthenticated
+        # route is a malformed credential, not an absent one, and servers are
+        # entitled to answer 401 to it.
+        if not config.api_key:
+            pass
+        elif config.api_key.startswith("cpk_"):
             headers["X-Api-Key"] = config.api_key
         else:
             headers["Authorization"] = f"Bearer {config.api_key}"
@@ -145,6 +155,25 @@ class APIClient:
 
     def register(self, email: str, password: str, name: str) -> dict[str, Any]:
         return self._request("POST", "/v1/auth/register", json={"email": email, "password": password, "name": name})
+
+    # -- Device authorization ------------------------------------------------
+    #
+    # `papayya login` with nothing to paste. Both calls are unauthenticated by
+    # definition: the point of the handshake is to end up holding a key.
+
+    def device_start(self, client_name: str) -> dict[str, Any]:
+        """Ask for a device code + user code pair."""
+        return self._request("POST", "/v1/device/code", json={"client_name": client_name})
+
+    def device_poll(self, device_code: str) -> dict[str, Any]:
+        """Ask what has happened to a device code.
+
+        Answers 200 with a ``status`` of pending / approved / denied / expired
+        / redeemed — never a 4xx for "still waiting", which ``_request`` would
+        raise on. The key arrives in the one response whose status is
+        ``approved``; there is no second chance to read it.
+        """
+        return self._request("POST", "/v1/device/token", json={"device_code": device_code})
 
     # -- Projects ------------------------------------------------------------
 
