@@ -287,9 +287,10 @@ class AgentRegistration:
     max_steps: int
     budget_usd: float | None
     durable: bool = False
-    # Per-agent default for the worker's wall-clock watchdog. None
-    # disables the watchdog entirely. Per-call overrides via the
-    # dispatcher payload take priority. ADR-0002 #2.
+    # Per-agent default for the worker's wall-clock watchdog. Hosted, deploy
+    # stores it on the agent and the server stamps it onto every lease
+    # payload (default 1800s when None); the payload always wins over this
+    # field there. Locally, None disables the watchdog. ADR-0002 #2.
     max_duration_seconds: float | None = None
     # Version tag that gets stamped on every run + step the worker
     # produces under this registration. Resolved at decoration time via
@@ -656,10 +657,11 @@ def agent(
         budget_usd: Per-run budget cap.
         max_duration_seconds: Wall-clock soft timeout for one invocation
             of the agent fn, enforced by the runtime worker (ADR-0002 #2).
-            ``None`` (the default) disables enforcement — existing agents
-            keep their pre-timeout behavior. The dispatcher payload's
-            ``max_duration_seconds`` field overrides this on a per-call
-            basis.
+            On the hosted pool ``papayya deploy`` stores it on the agent and
+            every queued item carries it; ``None`` (the default) means the
+            server's 1800s. A per-run ``timeout_seconds`` on
+            ``POST /v1/agents/{id}/runs`` outranks it. Clamped to 86400.
+            Running locally, ``None`` disables the watchdog.
 
             Caveats: signal-based watchdog (Unix only). Cannot interrupt
             blocking C calls (SSL handshakes, default ``requests.get``);

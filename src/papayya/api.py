@@ -208,6 +208,13 @@ class APIClient:
     def get_agent(self, agent_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/agents/{agent_id}")
 
+    def update_agent(self, agent_id: str, config: dict[str, Any]) -> dict[str, Any]:
+        """PATCH the agent. ``config`` is MERGED key by key server-side
+        (handler/agents.go mergeAgentConfig); a None value stores null, which
+        is how a key is cleared."""
+        return self._request("PATCH", f"/v1/agents/{agent_id}",
+                             json={"config": config})
+
     # -- Runs ----------------------------------------------------------------
 
     def trigger_run(

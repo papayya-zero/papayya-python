@@ -454,8 +454,52 @@ def _preflight_dependencies(project_dir: str) -> None:
     sys.exit(1)
 
 
+# The decorator owns these keys. `deploy` writes them on EVERY deploy, not
+# just the one that creates the agent — before, an existing agent printed
+# "Found existing agent" and kept whatever it was created with, so changing
+# `concurrency_per_key=` and redeploying changed nothing. An unset kwarg is
+# sent as null, which clears the key: deleting a cap from the decorator has to
+# delete it from the agent, or the decorator is not the source of truth.
+_DECORATOR_LIMIT_KEYS = ("concurrency_per_key", "rate_limit_per_min",
+                         "max_duration_seconds")
+
+
+def _decorator_limits(reg) -> dict[str, Any]:
+    return {key: getattr(reg, key, None) for key in _DECORATOR_LIMIT_KEYS}
+
+
+def _sync_decorator_limits(api: APIClient, agent_id: str, reg) -> None:
+    """Make the agent carry the decorator's limits — see _DECORATOR_LIMIT_KEYS.
+
+    Called only once the new bundle is READY, and on every path that resolves
+    an agent (found, created, or named with --agent-id). Earlier, a deploy
+    that failed its canary still left new caps live against the old code; and
+    --agent-id skipped the sync entirely, which is the "redeploy changed
+    nothing" defect all over again.
+
+    Caps are stamped onto an item when it is queued, so items already waiting
+    keep the limits they were queued with.
+    """
+    stored = api.get_agent(agent_id).get("config") or {}
+    if not isinstance(stored, dict):
+        stored = {}
+    changed = {k: v for k, v in _decorator_limits(reg).items()
+               if stored.get(k) != v}
+    if not changed:
+        return
+    api.update_agent(agent_id, config=changed)
+    for k, v in changed.items():
+        was = stored.get(k)
+        click.echo(f"  {k}: {was if was is not None else 'unset'} "
+                   f"→ {v if v is not None else 'unset'}")
+
+
 def _find_or_create_agent(api: APIClient, project_id: str, reg) -> str:
-    """Look up an agent by slug in the project, or create it. Returns agent ID."""
+    """Look up an agent by slug in the project, or create it. Returns agent ID.
+
+    Limits are NOT synced here — see _sync_decorator_limits, which runs after
+    the bundle is ready.
+    """
     slug = reg.name.lower().replace(" ", "-")
 
     # List agents and find by slug
@@ -473,10 +517,6 @@ def _find_or_create_agent(api: APIClient, project_id: str, reg) -> str:
     }
     if reg.budget_usd is not None:
         config["budget_usd"] = reg.budget_usd
-    if reg.concurrency_per_key is not None:
-        config["concurrency_per_key"] = reg.concurrency_per_key
-    if reg.rate_limit_per_min is not None:
-        config["rate_limit_per_min"] = reg.rate_limit_per_min
 
     result = api.create_agent(
         project_id=project_id,
@@ -1291,6 +1331,8 @@ def deploy(
                 click.echo(f"  Deployment {state}: {detail}", err=True)
                 failed_deploys.append((reg.name, detail))
                 continue
+
+            _sync_decorator_limits(api, resolved_agent_id, reg)
 
             slug = reg.name.lower().replace(" ", "-")
             deployed[slug] = resolved_agent_id
