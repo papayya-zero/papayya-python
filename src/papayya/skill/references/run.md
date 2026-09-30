@@ -47,7 +47,7 @@ One JSON object per line; `input` is what the function receives:
 ```bash
 papayya agents list                                   # NDJSON — copy the agent's "id" (a uuid)
 papayya runs submit --agent <agent-uuid> --file items.jsonl
-papayya runs submit --agent <agent-uuid> --file items.jsonl --budget 20   # cap the run at $20
+papayya runs submit --agent <agent-uuid> --file items.jsonl --budget 20   # RECORDED ONLY — not enforced yet
 ```
 
 `runs submit --agent` takes the **uuid**, not the name. It prints
@@ -58,7 +58,9 @@ item also gets its own run id (the `id` field in `items list`, and what
 `triage list` and `items get` print). `status`, `items list --run`, `pull --run`
 and `release --run` take the submission id. `logs`, `replay` and `pull --like`
 take an item's own run id.
-Throughput is the number of workers, not a submit flag.
+Throughput is the number of workers, not a submit flag. There is no enforced
+spend cap on a whole run yet — `--budget` is recorded, not applied; the only
+enforced cap is `budget_usd` per item (adopt.md §7).
 
 Generating the JSONL from the user's own data source is usually a few lines of
 Python; keep `item_id` stable and meaningful (a re-submission with the same

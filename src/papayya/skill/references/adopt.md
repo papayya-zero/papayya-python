@@ -23,11 +23,15 @@ existing module:
 ```python
 from papayya import agent
 
-@agent(name="triage")                 # name is REQUIRED — it is the deploy slug
+@agent(name="triage", model="gpt-4o-mini")   # name: the deploy slug; model: see below
 def triage(run, ticket: dict) -> dict:
     return classify(ticket["text"])   # the user's existing code, unchanged
 ```
 
+- `name=` is required. Also set `model=` to the model the code calls (or any
+  label if it calls none): it is a display label only — Papayya never routes
+  on it — but `papayya run` refuses an agent without one ("this agent
+  declares no model"), while `runs submit` doesn't.
 - `run` as the **first** parameter is how the durable handle is injected.
   Keep it even if unused.
 - The item's input arrives as the next argument. A JSON object input arrives
@@ -166,10 +170,18 @@ declares, not isolation Papayya enforces.
 
 - The worker pool imports only: the standard library, `papayya` and its
   dependencies (`httpx`, `pydantic`, `pyyaml`, `click`, `psutil`, `croniter`),
-  `openai`, `anthropic`, `tiktoken`. `papayya deploy` scans the source and
-  refuses anything else with a named list. If the user's code needs another
-  package, tell them — adding one means rebuilding their worker image; do not
-  paper over it by vendoring or lazy-importing.
+  `openai`, `anthropic`, `tiktoken`. `papayya deploy` scans the source's
+  imports **and** `requirements.txt`, and refuses anything else with a named
+  list. What to do, in order:
+  1. If the use is small and the standard library covers it, replace it — then
+     prove the behaviour is unchanged (tests, or `verify` over real fixtures).
+     Watch for behaviour the library supplied silently (date formats, locale).
+  2. Otherwise tell the user: adding a package means rebuilding their worker
+     image.
+  Don't silence the check with `PAPAYYA_SKIP_DEP_PREFLIGHT=1`, and don't wrap a
+  required import in `try/except ImportError` — both move the failure to item
+  1 at runtime. The except-guard is only for an import that is genuinely
+  optional.
 - Provider keys: `papayya secrets set ANTHROPIC_API_KEY <value>` (the user
   supplies the value). Secrets are injected into the item's environment at
   run time, so code reads `os.environ["ANTHROPIC_API_KEY"]` as usual. The
@@ -184,15 +196,21 @@ All optional, all on `@agent(...)`, all applied by the next `papayya deploy`:
 | `max_duration_seconds=3*3600` | per-item wall-clock ceiling; default 1800s, max 86400. Prefer splitting a giant item into smaller items over raising this. |
 | `concurrency_per_key=2` | at most 2 items of one tenant run at once; the rest queue |
 | `rate_limit="30/min"` | at most 30 items of one tenant start per minute (`"N/sec"` also accepted) |
-| `budget_usd=1.00` | per-run spend cap, measured against the project's rate card (`papayya rate-card show`); a run that hits it pauses, and `papayya resume` continues it. A model with no rate-card entry is unpriced, so it never trips the cap. |
+| `budget_usd=1.00` | spend cap **per item** (default $5), measured against the project's rate card; an item that goes over pauses, and `papayya resume <item-run-id>` continues it. It bounds one runaway item — it is **not** a cap on a whole run. A model with no rate-card entry is unpriced and never trips it. |
 | `agent_version="..."` | version stamp; defaults to `PAPAYYA_AGENT_VERSION`, then the git short SHA |
 
-Not built: automatic scheduling around the provider's own rate limit — a 429
-is retried like any other raise. Say "not yet" if asked.
+Not built yet — say "not yet" if asked, and don't promise them:
+- **A spend cap on a whole run.** `runs submit --budget` is recorded but
+  nothing enforces it. The only enforced cap is `budget_usd` per item. To bound
+  a run's spend today, bound the item count, and price the model first
+  (`papayya rate-card set <model> --input-per-million 2.50
+  --output-per-million 10`, prices from the user) so costs are visible.
+- Scheduling around the provider's own rate limit — a 429 is retried like any
+  other raise.
 
 ## Checklist before you deploy
 
-- [ ] Every `@agent` has `name=`; `run` is the first parameter.
+- [ ] Every `@agent` has `name=` and `model=`; `run` is the first parameter.
 - [ ] The undecorated function runs one item locally (see §2).
 - [ ] Each item has the user's own id; sub-parts have `id#part` step item ids.
 - [ ] At least one "did it work" signal exists beyond "didn't raise" — or you

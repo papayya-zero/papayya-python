@@ -47,7 +47,9 @@ verdict and recovery; a **step** is one checkpointed call inside an item; a
 
 ## Rules that hold everywhere
 
-- **`@agent` always takes a name:** `@agent(name="triage")`. Bare `@agent`
+- **`@agent` always takes a name, and should take a model label:**
+  `@agent(name="triage", model="gpt-4o-mini")`. Without `model=`, `papayya
+  run` refuses the agent. Bare `@agent`
   does not raise — it silently replaces the function with the decorator, and
   nothing runs. This is the most common adoption mistake.
 - **Name the item.** Every item should carry the user's own id for it

@@ -143,8 +143,15 @@ papayya.signal("T-1001", agent="triage", partition_key="acme",
                verdict="bad", reason="wrong refund category")
 ```
 
-(`verdict` is `bad` (the default), `good` or `corrected`.
-The user's app can call this from its own feedback handler.)
+- **The first argument is the `item_id` you submitted the work under** — not
+  some other id the complaint uses (a claim number, an order number). Map it
+  first: `papayya items list --agent triage` shows each item's `item_id` and
+  its input. Pass `partition_key` if the work was submitted with one.
+- `signal()` never raises on an id it can't match — it returns a `Future`. In
+  a script, call `.result()` and check `resolved_run_id`: `None` (with
+  `candidates: 0`) means it attached to nothing.
+- `verdict` is `bad` (the default), `good` or `corrected`. The user's app can
+  call this from its own feedback handler.
 
 ```bash
 papayya pull --agent triage --flagged
@@ -156,6 +163,18 @@ On a flagged cohort `verify` can only show the *answer* moved (the verdict
 was already ok); `--strict` fails if no answer changed. `release --flagged`
 requires an explicit `--outcome` — it will not widen its own selection.
 
+**Reading a flagged release:** these items were already `ok`, so success
+prints as `still ok` with `the answer CHANGED`, and `0 recovered` — report
+the changed answers, not the recovered count. The flag stays recorded after
+the fix (it is evidence), so `pull --flagged` keeps selecting the item.
+
+**Finding others "affected the same way":** `pull --like` often answers "no
+predicate fits" for a flagged item — nothing Papayya recorded was wrong with
+it. Write a check that detects the defect (adopt.md §4), deploy it, and
+re-drive the plausible population (e.g. that tenant's items: `release
+--tenant <t> --outcome any --latest`, with the user's go-ahead) — the check
+then marks every other affected item.
+
 ## 7. Report
 
 Tell the user, from what `release` / `replay` printed, not from expectation:
@@ -163,4 +182,7 @@ how many items recovered, how many are still not ok, **how many are newly
 broken**, and what the re-drive cost against the originals. If anything is
 still not ok, say which item ids and why, and stop — don't loop re-drives.
 Leave those items in `triage list` for the user; `triage acknowledge` /
-`dismiss` are the user's decision, not yours.
+`dismiss` are the user's decision, not yours. An item the code can't fix (the
+source document says `N/A`, the model rightly refuses) should end on an
+accurate verdict with a clear reason — that is a finished job, not a failure
+to keep re-driving.

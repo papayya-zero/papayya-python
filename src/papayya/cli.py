@@ -4967,7 +4967,9 @@ def _refuse_unwired_submit_flags(
 @runs.command("submit")
 @click.option("--agent", "agent_id", required=True, help="Agent ID to run each item against")
 @click.option("--file", "file_path", required=True, type=click.Path(exists=False), help="JSONL file — one item per line, e.g. {\"input\": ..., \"metadata\"?: ...}")
-@click.option("--budget", "budget_dollars", type=float, default=None, help="Total run budget in whole dollars (converted to cents)")
+@click.option("--budget", "budget_dollars", type=float, default=None, help="Budget for the whole run, in dollars. RECORDED, NOT YET ENFORCED — "
+                   "nothing pauses a run at this total. The enforced cap is "
+                   "@agent(budget_usd=...), per item.")
 @click.option("--concurrency", "concurrency_cap", type=int, default=None,
               help="NOT IMPLEMENTED — refused rather than silently dropped. "
                    "Throughput comes from the size of the worker pool.")
