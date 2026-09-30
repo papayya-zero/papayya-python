@@ -863,3 +863,24 @@ def test_the_confirmation_line_matches_the_verdict_it_stored(tmp_path, monkeypat
     assert sent[0]["verdict"] == "failed"
     assert "did NOT verify" in result.output
     assert "can now say this cohort was verified" not in result.output
+
+
+def test_discovery_imports_sibling_modules_and_takes_a_module_name(tmp_path, monkeypatch):
+    """Deploy could bundle a two-file project that verify then could not load
+    (`No module named 'helpers'`), and `--agent-module agent` — the spelling
+    the docs teach — was refused as `File not found: …/agent`."""
+    from papayya.durable._replay import _discover_agents
+
+    (tmp_path / "skill_drive_helpers.py").write_text("def shout(s):\n    return s.upper()\n")
+    (tmp_path / "agent.py").write_text(
+        "from papayya import agent\n"
+        "from skill_drive_helpers import shout\n"
+        "@agent(name='shouter')\n"
+        "def shouter(run, text):\n"
+        "    return shout(text)\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.path", list(__import__("sys").path))
+    for spelling in ("agent", "agent.py", str(tmp_path / "agent.py")):
+        regs = _discover_agents(spelling)
+        assert [r.name for r in regs] == ["shouter"], spelling

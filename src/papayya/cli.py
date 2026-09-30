@@ -5047,6 +5047,60 @@ def runs_submit(
         click.echo(f"\nNext:\n  papayya status {run_id}\n  papayya runs list")
 
 
+@main.group()
+def skill() -> None:
+    """Teach your coding agent Papayya (install the agent skill)."""
+
+
+@skill.command("install")
+@click.option("--user", "user_level", is_flag=True,
+              help="Install for every project on this machine "
+                   "(~/.claude/skills) instead of this repo (./.claude/skills).")
+@click.option("--dir", "skills_dir", default=None, type=click.Path(file_okay=False),
+              help="Skills directory to install into, for agents that read "
+                   "skills from somewhere else (e.g. .agents/skills).")
+def skill_install(user_level: bool, skills_dir: str | None) -> None:
+    """Install the Papayya skill for Claude Code and other coding agents.
+
+    \b
+      papayya skill install          # ./.claude/skills/papayya — commit it
+      papayya skill install --user   # ~/.claude/skills/papayya
+      papayya skill install --dir .agents/skills
+
+    The skill teaches your agent to put code on Papayya, deploy and run it,
+    and find and re-drive the items that didn't work — using this CLI's
+    commands, at this CLI's version. Run it again after upgrading papayya.
+    """
+    from papayya._skill import SkillInstallError, install
+
+    if user_level and skills_dir:
+        click.echo("Error: pass --user or --dir, not both.", err=True)
+        sys.exit(2)
+    if skills_dir:
+        base = Path(skills_dir)
+    elif user_level:
+        base = Path.home() / ".claude" / "skills"
+    else:
+        base = Path.cwd() / ".claude" / "skills"
+
+    try:
+        result = install(base)
+    except SkillInstallError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+    click.echo(f"Installed the Papayya skill (papayya {result.version}) to {result.target}")
+    for p in result.written:
+        click.echo(f"  {p.relative_to(result.target)}")
+    for p in result.removed:
+        click.echo(f"  removed stale {p.relative_to(result.target)}")
+    click.echo("")
+    click.echo("Your agent loads it on its next session — ask it to put a "
+               "pipeline on Papayya, or why an item didn't work.")
+    if not user_level and not skills_dir:
+        click.echo("Commit .claude/skills/papayya so your team's agents get it too.")
+
+
 # Deprecated alias (Plan 34: batch → run): `papayya batch submit` keeps
 # working, hidden from --help. The command object is shared, so behavior
 # can never drift from `runs submit`.
@@ -5069,7 +5123,7 @@ main.add_command(batch)
 # Plan 37: `example`, `dev`, and `project` (local ledger export/import) are
 # deactivated local surfaces — dropped from the help tiers.
 main.sections = [
-    ("Getting started", ["deploy", "replay", "login"]),
+    ("Getting started", ["deploy", "replay", "login", "skill"]),
     # `pull` and `verify` sit beside `triage` and `replay` deliberately: they
     # are the recovery loop's verbs (Plan 41 R4 / ADR 0009 D7b), and an
     # operator looking for "what do I do about these failures" should meet

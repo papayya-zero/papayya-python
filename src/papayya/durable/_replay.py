@@ -26,6 +26,7 @@ import inspect
 import json
 import os
 import sqlite3
+import sys
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -125,11 +126,26 @@ def _discover_agents(path: str | Path) -> list[Any]:
 
     filepath = Path(path).resolve()
     if not filepath.exists():
-        raise ReplayError(f"File not found: {filepath}")
+        # `--agent-module agent` is how the docs have always spelled it, and a
+        # module name is what the flag's name says. Accept `agent` and
+        # `pkg.agent` as well as a path.
+        as_module = Path(*str(path).split(".")).with_suffix(".py").resolve()
+        if str(path).endswith(".py") or not as_module.exists():
+            raise ReplayError(f"File not found: {filepath}")
+        filepath = as_module
 
     spec = importlib.util.spec_from_file_location("_agent_module", filepath)
     if spec is None or spec.loader is None:
         raise ReplayError(f"Cannot load module from: {filepath}")
+
+    # The file's own directory is importable, as it is under `python agent.py`
+    # and under `papayya deploy` — without it a project of more than one file
+    # deployed fine and then could not be verified (`No module named
+    # 'helpers'`). Left in place: verify calls the agent after this returns,
+    # and a lazy sibling import inside the function must still resolve then.
+    project_dir = str(filepath.parent)
+    if project_dir not in sys.path:
+        sys.path.insert(0, project_dir)
 
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

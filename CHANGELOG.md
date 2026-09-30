@@ -4,6 +4,13 @@ All notable changes to the `papayya` Python package.
 
 ## Unreleased
 
+**`papayya skill install` — the Papayya skill for coding agents.** Writes an
+Agent Skills–format skill (`SKILL.md` + three references: adopt, run,
+recover) to `./.claude/skills/papayya`, or `--user` / `--dir`. It ships in
+the wheel so it always describes this CLI's own commands; the version is
+stamped into its frontmatter, and `tests/test_skill.py` resolves every
+`papayya …` line and `--flag` it teaches against the real click tree.
+
 > **Requires a control plane at migration 073 or later.** This release
 > sends three new fields on every checkpoint write. The release that
 > applied migration 072 accepts and ignores them; anything older rejects
