@@ -4,6 +4,14 @@ All notable changes to the `papayya` Python package.
 
 ## Unreleased
 
+**`runs submit --budget` is enforced (plan 71).** A run whose estimated spend
+passes its budget pauses as a whole; `papayya resume <run-id> --budget N` (or
+`--no-budget`) continues it, and `papayya resume <item-run-id> --budget N`
+raises an item's own cap. A budget pause is never resumed under the same cap
+— it would stop again on the next step. `papayya status` prints the budget.
+`deploy` now syncs `@agent(budget_usd=)` on every deploy, not only the first.
+Requires a control plane at migration 115.
+
 **A model call that declined, or answered nothing, now grades `degraded`.**
 `@papayya.llm` / `run.llm_step` inspected only the stop reason, so an OpenAI
 refusal (`finish_reason: "stop"`, text in `message.refusal`) and an empty
