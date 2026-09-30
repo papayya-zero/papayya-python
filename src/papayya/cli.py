@@ -460,8 +460,13 @@ def _preflight_dependencies(project_dir: str) -> None:
 # `concurrency_per_key=` and redeploying changed nothing. An unset kwarg is
 # sent as null, which clears the key: deleting a cap from the decorator has to
 # delete it from the agent, or the decorator is not the source of truth.
+#
+# budget_usd joined in plan 71: it was written only when deploy CREATED the
+# agent, so an agent first deployed without a budget kept none through every
+# later deploy — driven, `@agent(budget_usd=0.10)` left the agent's config at
+# {model, max_steps} and its items took the $5 default.
 _DECORATOR_LIMIT_KEYS = ("concurrency_per_key", "rate_limit_per_min",
-                         "max_duration_seconds")
+                         "max_duration_seconds", "budget_usd")
 
 
 def _decorator_limits(reg) -> dict[str, Any]:
@@ -1875,45 +1880,72 @@ def replay_cmd(
 
 @main.command("resume")
 @click.argument("run_id")
+@click.option("--budget", "budget_usd", type=float, default=None,
+              help="New budget, in dollars. For a run: the new total for the "
+                   "whole run. For an item paused at its own cap: the item's "
+                   "new cap. Must be above what is already spent.")
+@click.option("--no-budget", "lift_budget", is_flag=True,
+              help="Remove a run's budget cap and continue.")
 @click.pass_context
-def resume_cmd(ctx: click.Context, run_id: str) -> None:
-    """Resume a run a fence stopped.
+def resume_cmd(ctx: click.Context, run_id: str, budget_usd: float | None,
+               lift_budget: bool) -> None:
+    """Resume a run or item a fence stopped.
 
     \b
-      papayya resume <run_id>
+      papayya resume <item-run-id>                       # a degraded-streak pause
+      papayya resume <run-id> --budget 1.00              # a run over its budget
+      papayya resume <run-id> --no-budget                #   ...with the cap removed
+      papayya resume <item-run-id> --budget 0.50         # an item at its own cap
 
-    The verb for a run something DECIDED to stop, as distinct from `replay`,
-    which is the verb for a run that ENDED badly. The server refuses each on
-    the other's states, and until this command existed a fenced run had no way
-    out through the CLI at all: `replay` answers 409 "run is paused; only a
-    terminal run can be replayed", and there was nothing else to type.
+    The verb for work something DECIDED to stop, as distinct from `replay`,
+    which is the verb for work that ENDED badly. The server refuses each on
+    the other's states.
 
-    Resuming clears the pause and re-queues the run's parked item. Two numbers
-    come back and they are worth reading together — see the output.
+    A BUDGET PAUSE NEEDS A NEW BUDGET. The fence compares what has been spent
+    with the cap, so continuing under the same cap stops again on the next
+    step — the server refuses that, and says what the numbers are. A run that
+    went over its budget is resumed as a whole: every item it stopped
+    continues from its last saved step, and every item it held back starts.
     """
+    if budget_usd is not None and lift_budget:
+        click.echo("Error: pass --budget or --no-budget, not both.", err=True)
+        sys.exit(2)
     scope = _env_scope(ctx.obj)
     config = APIConfig(api_key=_require_api_key(scope), base_url=scope.base_url)
     api = APIClient(config)
     try:
+        # One id, two nouns (plan 71): an ITEM is tried first, and a 404 there
+        # means the id is a RUN — the same routing `papayya status` uses.
+        # --no-budget only means something for a run (an item's own cap can
+        # be raised, not removed), so it goes there directly.
+        if lift_budget:
+            _resume_submission(api, run_id, None, True)
+            return
         try:
-            result = api.resume_run(run_id)
+            result = api.resume_run(run_id, budget_usd=budget_usd)
         except PapayyaAPIError as exc:
-            # The 409 names the other verb, because being told "this is not
-            # resumable" without being told what IS is how a dead end at 2am
-            # gets built.
+            if getattr(exc, "status", None) == 404:
+                _resume_submission(api, run_id, budget_usd, lift_budget)
+                return
             if getattr(exc, "status", None) == 409:
-                click.echo(
-                    f"Error: {exc}\n"
-                    f"  A run that ENDED badly is replayed, not resumed:\n"
-                    f"    papayya replay {run_id}",
-                    err=True,
-                )
+                msg = _api_message(exc)
+                click.echo(f"Error: {msg}", err=True)
+                # Only the "not paused" refusal points at replay; a budget
+                # refusal already carries its own command.
+                if "only paused" in msg:
+                    click.echo(
+                        f"  A run that ENDED badly is replayed, not resumed:\n"
+                        f"    papayya replay {run_id}",
+                        err=True,
+                    )
                 sys.exit(1)
             click.echo(f"Error: resume failed ({exc.status}): {exc}", err=True)
             sys.exit(1)
 
         click.echo(f"Resumed: {result.get('run_id', run_id)}")
         click.echo(f"  Status: {result.get('status', 'unknown')}")
+        if budget_usd is not None:
+            click.echo(f"  Budget: raised to ${budget_usd:.2f}")
 
         # THE TWO NUMBERS, and why both are printed rather than a cheerful
         # "resumed". `reexecuting=0` means this will produce exactly what it
@@ -1923,7 +1955,7 @@ def resume_cmd(ctx: click.Context, run_id: str) -> None:
         reexecuting = result.get("reexecuting", 0)
         if result.get("redriven"):
             click.echo(f"  Re-executing: {reexecuting} step(s) the fence objected to")
-            if not reexecuting:
+            if not reexecuting and budget_usd is None:
                 click.echo(
                     "  Nothing will be re-executed, so this will produce what it "
                     "produced before.\n"
@@ -1937,6 +1969,56 @@ def resume_cmd(ctx: click.Context, run_id: str) -> None:
             )
     finally:
         api.close()
+
+
+def _api_message(exc: PapayyaAPIError) -> str:
+    """The server's own sentence from an error, not the raw envelope.
+
+    PapayyaAPIError carries ``HTTP 409: {"error":{"code":…,"message":…}}``;
+    a refusal written to be read ("$0.49 has already been spent…") is worth
+    printing as a sentence.
+    """
+    text = str(exc)
+    _, _, body = text.partition(": ")
+    try:
+        msg = json.loads(body).get("error", {}).get("message")
+    except (ValueError, AttributeError):
+        msg = None
+    return msg or text
+
+
+def _resume_submission(api: APIClient, run_id: str, budget_usd: float | None,
+                       lift_budget: bool) -> None:
+    """Resume a RUN (a submission) its budget paused — plan 71."""
+    if budget_usd is None and not lift_budget:
+        run = api.get_run_v2(run_id)
+        if run is None:
+            click.echo(f"Error: no run or item {run_id}", err=True)
+            sys.exit(1)
+        budget = run.get("budget") or {}
+        spent = budget.get("consumed_usd") or 0
+        click.echo(
+            f"Error: {run_id} is a run, and a run is paused by its budget — say what the budget "
+            f"is now (${spent:.2f} spent so far):\n"
+            f"    papayya resume {run_id} --budget <new total>\n"
+            f"    papayya resume {run_id} --no-budget",
+            err=True,
+        )
+        sys.exit(2)
+    try:
+        result = api.resume_run_v2(run_id, budget_usd=budget_usd, lift_budget=lift_budget)
+    except PapayyaAPIError as exc:
+        click.echo(f"Error: {_api_message(exc)}", err=True)
+        sys.exit(1)
+    budget = result.get("budget") or {}
+    limit = budget.get("limit_usd")
+    spent = budget.get("consumed_usd") or 0
+    click.echo(f"Resumed run: {run_id}")
+    click.echo(f"  Budget: ${spent:.2f} spent of "
+               + (f"${limit:.2f}" if limit is not None else "no cap"))
+    click.echo(f"  Continuing: {result.get('resumed', 0)} item(s) from their last saved step")
+    click.echo(f"  Starting:   {result.get('unparked', 0)} item(s) that had not started")
+    click.echo(f"\nNext:\n  papayya status {run_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -4239,9 +4321,36 @@ def _echo_submission_status(api: "APIClient", run_id: str,
                + (f" — {run.get('queued_count', 0)} queued, "
                   f"{run.get('running_count', 0)} running, "
                   f"{run.get('completed_count', 0)} completed"
+                  + (f", {run.get('paused_count')} paused" if run.get("paused_count") else "")
                   if run.get("status") not in ("completed",) else ""))
     click.echo(f"Cost:    {_fmt_run_cost(run)}")
+    _echo_run_budget(run, run_id)
     click.echo(f"\nItems in this run:  papayya items list --run {run_id}")
+
+
+def _echo_run_budget(run: dict[str, Any], run_id: str) -> None:
+    """The run's budget, when it declared one (plan 71).
+
+    The spend is an ESTIMATE — tokens × the project's rate card — so it says
+    so, and when some of the run's items are unpriced it says the cap cannot
+    see them: a cap that silently ignores the model a customer actually uses
+    is 095's first objection to enforcing this at all.
+    """
+    budget = run.get("budget") or {}
+    limit = budget.get("limit_usd")
+    if limit is None:
+        return
+    spent = budget.get("consumed_usd") or 0
+    line = f"Budget:  ${spent:.2f} of ${limit:.2f} (estimated from your rate card)"
+    if budget.get("paused_at"):
+        line += " — PAUSED"
+    click.echo(line)
+    unpriced = run.get("unpriced_item_count") or 0
+    if unpriced:
+        click.echo(f"         {unpriced} item(s) used a model with no rate-card entry; "
+                   "the budget cannot see what they spent (papayya rate-card set).")
+    if budget.get("paused_at"):
+        click.echo(f"         Resume it:  papayya resume {run_id} --budget <new total>")
 
 
 def _fmt_run_cost(run: dict[str, Any]) -> str:
@@ -4967,9 +5076,11 @@ def _refuse_unwired_submit_flags(
 @runs.command("submit")
 @click.option("--agent", "agent_id", required=True, help="Agent ID to run each item against")
 @click.option("--file", "file_path", required=True, type=click.Path(exists=False), help="JSONL file — one item per line, e.g. {\"input\": ..., \"metadata\"?: ...}")
-@click.option("--budget", "budget_dollars", type=float, default=None, help="Budget for the whole run, in dollars. RECORDED, NOT YET ENFORCED — "
-                   "nothing pauses a run at this total. The enforced cap is "
-                   "@agent(budget_usd=...), per item.")
+@click.option("--budget", "budget_dollars", type=float, default=None, help="Budget for the whole run, in dollars. When the run's estimated "
+                   "spend (tokens × your rate card) passes it, the run pauses: "
+                   "nothing new starts, items in flight stop at their next "
+                   "step, and `papayya resume <run-id> --budget N` continues. "
+                   "Separate from @agent(budget_usd=...), which caps each item.")
 @click.option("--concurrency", "concurrency_cap", type=int, default=None,
               help="NOT IMPLEMENTED — refused rather than silently dropped. "
                    "Throughput comes from the size of the worker pool.")

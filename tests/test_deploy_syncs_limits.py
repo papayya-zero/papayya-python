@@ -71,3 +71,13 @@ def test_finding_an_agent_does_not_touch_its_limits():
                            "config": {"concurrency_per_key": 4}}])
     assert _find_or_create_agent(api, "p", reg(concurrency_per_key=1)) == "ag_1"
     assert api.patches == []
+
+
+def test_a_budget_added_after_the_agent_exists_reaches_it():
+    """Plan 71 drive: an agent first deployed with no budget kept none through
+    every later deploy — budget_usd was written only by the CREATE — so
+    `@agent(budget_usd=0.10)` left the config at {model, max_steps} and its
+    items took the $5 default."""
+    api = FakeAPI({"model": "extract-mini", "max_steps": 50})
+    _sync_decorator_limits(api, "ag_1", reg(budget_usd=0.10))
+    assert api.patches == [("ag_1", {"budget_usd": 0.10})]

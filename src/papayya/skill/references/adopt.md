@@ -196,17 +196,17 @@ All optional, all on `@agent(...)`, all applied by the next `papayya deploy`:
 | `max_duration_seconds=3*3600` | per-item wall-clock ceiling; default 1800s, max 86400. Prefer splitting a giant item into smaller items over raising this. |
 | `concurrency_per_key=2` | at most 2 items of one tenant run at once; the rest queue |
 | `rate_limit="30/min"` | at most 30 items of one tenant start per minute (`"N/sec"` also accepted) |
-| `budget_usd=1.00` | spend cap **per item** (default $5), measured against the project's rate card; an item that goes over pauses, and `papayya resume <item-run-id>` continues it. It bounds one runaway item — it is **not** a cap on a whole run. A model with no rate-card entry is unpriced and never trips it. |
+| `budget_usd=1.00` | spend cap **per item** (default $5): it bounds one runaway item. An item that goes over pauses; `papayya resume <item-run-id> --budget <higher cap>` continues it. For a cap on a whole run, see below. |
 | `agent_version="..."` | version stamp; defaults to `PAPAYYA_AGENT_VERSION`, then the git short SHA |
 
-Not built yet — say "not yet" if asked, and don't promise them:
-- **A spend cap on a whole run.** `runs submit --budget` is recorded but
-  nothing enforces it. The only enforced cap is `budget_usd` per item. To bound
-  a run's spend today, bound the item count, and price the model first
-  (`papayya rate-card set <model> --input-per-million 2.50
-  --output-per-million 10`, prices from the user) so costs are visible.
-- Scheduling around the provider's own rate limit — a 429 is retried like any
-  other raise.
+**A cap on a whole run** is `runs submit --budget N` (run.md). Both caps are
+estimates — tokens × the project's rate card — so price the model first, with
+the user's prices: `papayya rate-card set <model> --input-per-million 2.50
+--output-per-million 10`. A model with no rate-card entry is unpriced and
+**neither cap can see it**; `papayya status` says so when it happens.
+
+Not built yet — say "not yet" if asked: scheduling around the provider's own
+rate limit (a 429 is retried like any other raise).
 
 ## Checklist before you deploy
 

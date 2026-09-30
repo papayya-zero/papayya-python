@@ -107,9 +107,16 @@ papayya replay <run-id>             # same code: reuses every step that already 
 papayya replay <run-id> --latest    # on the newly deployed code: re-runs every step
 papayya replay <run-id> --tenant acme
 
-# A run a fence paused:
-papayya resume <run-id>
+# Something a fence paused:
+papayya resume <item-run-id>                       # a degraded streak
+papayya resume <run-id> --budget <new total>       # a run over its budget (--no-budget lifts it)
+papayya resume <item-run-id> --budget <new cap>    # an item over its own cap
 ```
+
+A budget pause is always resumed with a new budget — the same cap would stop
+it again on the next step, and the server refuses that. The new number is the
+user's decision. An item stopped by its run's budget is resumed with the run,
+not on its own; the refusal names the run id.
 
 - **`--latest` means "on the code I just deployed".** Without it, each item
   replays on the version it originally ran — right for a transient failure
