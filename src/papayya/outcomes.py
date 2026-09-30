@@ -99,7 +99,11 @@ def inspect_degenerate_embedding(result: Any) -> OutcomeVerdict:
     return OK
 
 
-_DEGENERATE_STOP_REASONS = frozenset({"length", "content_filter", "refusal", "error"})
+# `length` (OpenAI) and `max_tokens` (Anthropic) are the same event — the answer
+# was cut off — under each provider's own name.
+_DEGENERATE_STOP_REASONS = frozenset(
+    {"length", "max_tokens", "content_filter", "refusal", "error"}
+)
 
 
 def inspect_llm_stop_reason(usage: Any) -> OutcomeVerdict:
@@ -114,6 +118,89 @@ def inspect_llm_stop_reason(usage: Any) -> OutcomeVerdict:
     stop_reason = getattr(usage, "stop_reason", None)
     if stop_reason in _DEGENERATE_STOP_REASONS:
         return OutcomeVerdict("degraded", f"llm_stop_reason:{stop_reason}")
+    return OK
+
+
+def _field(obj: Any, key: str) -> Any:
+    """``obj[key]`` for a dict, ``obj.key`` for a provider SDK object."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _has_text(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
+# Anthropic blocks that are not the answer: reasoning shown or hidden. A reply
+# made only of these has thought and said nothing.
+_NON_ANSWER_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
+
+def _openai_message_verdict(choices: Any) -> OutcomeVerdict:
+    messages = [_field(c, "message") for c in choices or []]
+    messages = [m for m in messages if m is not None]
+    if not messages:
+        return OK
+    if any(_has_text(_field(m, "refusal")) for m in messages):
+        return OutcomeVerdict("degraded", "llm_refusal")
+
+    def answered(m: Any) -> bool:
+        if _field(m, "tool_calls") or _field(m, "function_call"):
+            return True
+        content = _field(m, "content")
+        if isinstance(content, list):  # content parts, on compatible APIs
+            return any(
+                _has_text(_field(p, "text")) or _field(p, "type") not in (None, "text")
+                for p in content
+            )
+        return _has_text(content)
+
+    if not any(answered(m) for m in messages):
+        return OutcomeVerdict("degraded", "llm_empty_completion")
+    return OK
+
+
+def _anthropic_content_verdict(content: Any) -> OutcomeVerdict:
+    if not isinstance(content, (list, tuple)):
+        return OK
+    for block in content:
+        kind = _field(block, "type")
+        if kind == "text":
+            if _has_text(_field(block, "text")):
+                return OK
+        elif kind not in _NON_ANSWER_BLOCKS:
+            return OK  # tool_use and friends: the model acted instead of saying
+    return OutcomeVerdict("degraded", "llm_empty_completion")
+
+
+def inspect_llm_response(result: Any, usage: Any) -> OutcomeVerdict:
+    """Flag a model call that answered nothing, or declined to.
+
+    Runs only on a response the usage extractor recognised as a provider's, so
+    a step that returns its own dict is never read as a chat completion.
+
+    - ``llm_refusal`` — OpenAI's structured ``message.refusal``. (Anthropic
+      reports its refusals as ``stop_reason: refusal``, which
+      :func:`inspect_llm_stop_reason` already catches.)
+    - ``llm_empty_completion`` — no text that isn't whitespace and no tool call.
+
+    Deliberately NOT a phrase match on "I'm sorry, I can't…": a support agent
+    telling a customer it can't find their order is a correct answer, and a
+    verdict that fires on healthy items teaches people to ignore verdicts. A
+    pipeline whose model refuses in prose declares that as a check.
+    """
+    shape = getattr(usage, "provider_shape", None)
+    if result is None or shape is None:
+        return OK
+    try:
+        if shape in ("openai", "dict-openai"):
+            return _openai_message_verdict(_field(result, "choices"))
+        if shape in ("anthropic", "dict-anthropic"):
+            return _anthropic_content_verdict(_field(result, "content"))
+    except Exception:
+        # An inspector is an observer; a shape it misreads must not fail a run.
+        log.debug("inspect_llm_response: unreadable %s response", shape, exc_info=True)
     return OK
 
 
@@ -428,7 +515,8 @@ def inspect_result(
 ) -> OutcomeVerdict:
     """Run all inspectors and return the first degraded verdict.
 
-    Order: stop-reason first (so LLM-shape signal wins over empty/zero
+    Order: stop-reason first, then the response itself (a refusal or an
+    empty completion), so LLM-shape signal wins over empty/zero
     checks on the response object), then conservation, then empty, then
     degenerate embedding. Returns :data:`OK` when all inspectors pass.
 
@@ -439,6 +527,9 @@ def inspect_result(
     unchanged.
     """
     verdict = inspect_llm_stop_reason(usage)
+    if verdict.status != "ok":
+        return verdict
+    verdict = inspect_llm_response(result, usage)
     if verdict.status != "ok":
         return verdict
     verdict = inspect_conservation(result, contract, inputs)

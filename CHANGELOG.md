@@ -4,6 +4,16 @@ All notable changes to the `papayya` Python package.
 
 ## Unreleased
 
+**A model call that declined, or answered nothing, now grades `degraded`.**
+`@papayya.llm` / `run.llm_step` inspected only the stop reason, so an OpenAI
+refusal (`finish_reason: "stop"`, text in `message.refusal`) and an empty
+completion from either provider graded `ok` — while the docs said they
+didn't. New reasons: `llm_refusal`, `llm_empty_completion`; Anthropic's
+`max_tokens` now counts as truncation beside OpenAI's `length`. A refusal
+written as prose is deliberately not matched — an apology is often a correct
+answer. Applies only to responses the usage extractor recognises as a
+provider's; a step returning its own dict is untouched.
+
 **`papayya skill install` — the Papayya skill for coding agents.** Writes an
 Agent Skills–format skill (`SKILL.md` + three references: adopt, run,
 recover) to `./.claude/skills/papayya`, or `--user` / `--dir`. It ships in

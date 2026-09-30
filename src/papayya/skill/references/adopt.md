@@ -90,9 +90,17 @@ Rules:
 
 On the leaf function that actually calls the provider, add `@papayya.llm`.
 Papayya never wraps or replaces the user's client; it records the call as an
-LLM step (model, tokens, stop reason, cost) and inspects the response:
-a refusal, an empty completion or a truncated stop reason marks the item
-`degraded` with no check written.
+LLM step (model, tokens, stop reason, cost) and inspects the response.
+Return the provider's response (or its `model_dump()`) from this function —
+that is what the tokens and stop reason are read from.
+
+What the built-in inspection catches, with no check written: a refusal
+(OpenAI's `message.refusal`, Anthropic's `stop_reason: refusal`), an empty
+completion (no text and no tool call), a cut-off answer (`length` /
+`max_tokens`), and a content filter. **What it does not catch:** a refusal
+written as prose ("I'm sorry, I can't…") — deliberately, since an apology is
+often a correct answer. If this pipeline's model refuses in prose, declare a
+check for it (§4).
 
 ```python
 import papayya
