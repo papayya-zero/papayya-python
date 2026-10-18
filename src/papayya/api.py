@@ -225,7 +225,7 @@ class APIClient:
         system_prompt: str,
         input_data: Any,
         max_steps: int = 50,
-        budget_cents: int = 500,
+        budget_cents: int | None = None,
         item_id: str | None = None,
         partition_key: str | None = None,
     ) -> dict[str, Any]:
@@ -235,7 +235,6 @@ class APIClient:
             "system_prompt": system_prompt,
             "input": input_data,
             "max_steps": max_steps,
-            "budget_cents": budget_cents,
         }
         # Omitted rather than sent as null (plan 67 S2): the route treats an
         # absent item_id as "the caller declared none" and mints a surrogate,
@@ -249,7 +248,7 @@ class APIClient:
             body["partition_key"] = partition_key
         return self._request("POST", "/v1/runs", json=body)
 
-    def resume_run(self, run_id: str, *, budget_usd: float | None = None) -> dict[str, Any]:
+    def resume_run(self, run_id: str) -> dict[str, Any]:
         """Resume a paused run — clear the fence and re-drive what it stopped.
 
         The verb for a run something DECIDED to stop, as distinct from
@@ -264,23 +263,8 @@ class APIClient:
         again). ``redriven=false`` means the pause was cleared but the lease
         had already been completed, so there is nothing to re-queue — replay
         it instead.
-
-        ``budget_usd`` raises the item's OWN budget cap before resuming — the
-        only way a budget-paused item can continue, since the fence compares
-        running totals and would re-pause it on its next step (plan 71).
         """
-        body = {"budget_usd": budget_usd} if budget_usd is not None else None
-        return self._request("POST", f"/v1/durable/runs/{run_id}/resume", json=body)
-
-    def resume_run_v2(
-        self, run_id: str, *, budget_usd: float | None = None, lift_budget: bool = False,
-    ) -> dict[str, Any]:
-        """Resume a SUBMISSION its budget paused (plan 71), under a new total
-        for the whole run (``budget_usd``) or none (``lift_budget``). Every
-        item the pause stopped continues; the response counts them."""
-        body: dict[str, Any] = (
-            {"lift_budget": True} if lift_budget else {"budget_usd": budget_usd})
-        return self._request("POST", f"/v2/runs/{run_id}/resume", json=body)
+        return self._request("POST", f"/v1/durable/runs/{run_id}/resume")
 
     def replay_run(
         self,

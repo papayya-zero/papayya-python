@@ -47,7 +47,6 @@ One JSON object per line; `input` is what the function receives:
 ```bash
 papayya agents list                                   # NDJSON — copy the agent's "id" (a uuid)
 papayya runs submit --agent <agent-uuid> --file items.jsonl
-papayya runs submit --agent <agent-uuid> --file items.jsonl --budget 20   # pause the run at ~$20
 ```
 
 `runs submit --agent` takes the **uuid**, not the name. It prints
@@ -60,14 +59,8 @@ and `release --run` take the submission id. `logs`, `replay` and `pull --like`
 take an item's own run id.
 Throughput is the number of workers, not a submit flag.
 
-**`--budget N` caps the whole run.** When its estimated spend passes N, the run
-pauses: nothing new starts, items in flight stop at their next step (their
-finished steps are kept), and `papayya status <run-id>` shows `Budget: … —
-PAUSED`. Expect a small overshoot — up to one step per item that was in
-flight. `papayya resume <run-id> --budget <new total>` (or `--no-budget`)
-continues every one of them; this spends money, so it needs the user's
-go-ahead and the new number from them. Re-drives (`replay`, `release`) are
-separate runs and are not counted against the original run's budget.
+**Spend is tracked, never capped.** `papayya status <run-id>` shows the run's
+cost; nothing pauses or stops on it, and `--budget` is refused.
 
 Generating the JSONL from the user's own data source is usually a few lines of
 Python; keep `item_id` stable and meaningful (a re-submission with the same
@@ -95,8 +88,8 @@ How to read them:
   failed items) and an `Outcome:` line that counts **degraded steps only** —
   report both lines. `runs list` shows only the status column.
 - `failed` means it raised through its retries; `status` and `logs` say why.
-- `paused` means a fence stopped it (a budget, a streak of degraded items) —
-  that's `papayya resume`, see recover.md. A budget pause needs a new budget.
+- `paused` means a fence stopped it (a streak of degraded items, provider
+  credit) — that's `papayya resume`, see recover.md.
 - `queued` for seconds is normal; `queued` for many minutes usually means no
   worker is running or a per-tenant cap is holding it. `status` says how long
   it has waited.

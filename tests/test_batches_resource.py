@@ -43,13 +43,14 @@ def test_create_sends_items_and_optional_caps() -> None:
         return httpx.Response(200, json={"group_id": "grp-1", "status": "queued"})
 
     batches, _ = _make_batches(handler)
-    result = batches.create(
-        agent_id="agent-1",
-        items=[{"input": {"prompt": "a"}}, {"input": {"prompt": "b"}}],
-        name="lead enrichment",
-        budget_cents_cap=2000,
-        concurrency_cap=5,
-    )
+    with pytest.warns(FutureWarning, match="never caps it"):
+        result = batches.create(
+            agent_id="agent-1",
+            items=[{"input": {"prompt": "a"}}, {"input": {"prompt": "b"}}],
+            name="lead enrichment",
+            budget_cents_cap=2000,
+            concurrency_cap=5,
+        )
 
     assert result == {"group_id": "grp-1", "status": "queued"}
     assert captured["method"] == "POST"
@@ -60,7 +61,8 @@ def test_create_sends_items_and_optional_caps() -> None:
     assert body["agent_id"] == "agent-1"
     assert body["items"] == [{"input": {"prompt": "a"}}, {"input": {"prompt": "b"}}]
     assert body["name"] == "lead enrichment"
-    assert body["budget_cents_cap"] == 2000
+    # Plan 72: a budget is accepted, warned about, and never sent.
+    assert "budget_cents_cap" not in body
     assert body["concurrency_cap"] == 5
     # Optional fields not passed should not appear in the body.
     assert "callback_url" not in body
@@ -90,11 +92,12 @@ def test_create_stream_sends_ndjson_header_then_items() -> None:
         return httpx.Response(200, json={"group_id": "grp-3", "status": "queued"})
 
     batches, _ = _make_batches(handler)
-    result = batches.create_stream(
-        agent_id="agent-9",
-        items=[{"input": "a"}, {"input": "b"}, {"input": "c"}],
-        budget_cents_cap=500,
-    )
+    with pytest.warns(FutureWarning, match="never caps it"):
+        result = batches.create_stream(
+            agent_id="agent-9",
+            items=[{"input": "a"}, {"input": "b"}, {"input": "c"}],
+            budget_cents_cap=500,
+        )
 
     assert result == {"group_id": "grp-3", "status": "queued"}
     assert captured["content_type"] == "application/x-ndjson"
@@ -103,7 +106,7 @@ def test_create_stream_sends_ndjson_header_then_items() -> None:
 
     header = json.loads(lines[0])
     assert header["agent_id"] == "agent-9"
-    assert header["budget_cents_cap"] == 500
+    assert "budget_cents_cap" not in header
     assert "items" not in header  # items go in subsequent lines, not the header
     for i, expected in enumerate(["a", "b", "c"], start=1):
         item = json.loads(lines[i])

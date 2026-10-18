@@ -461,12 +461,11 @@ def _preflight_dependencies(project_dir: str) -> None:
 # sent as null, which clears the key: deleting a cap from the decorator has to
 # delete it from the agent, or the decorator is not the source of truth.
 #
-# budget_usd joined in plan 71: it was written only when deploy CREATED the
-# agent, so an agent first deployed without a budget kept none through every
-# later deploy — driven, `@agent(budget_usd=0.10)` left the agent's config at
-# {model, max_steps} and its items took the $5 default.
+# budget_usd is NOT one of them (plan 72): budgets are not part of the
+# product's mechanics. An agent deployed under plan 71 may still carry one in
+# its config, so the sync clears it (sends null) once — see below.
 _DECORATOR_LIMIT_KEYS = ("concurrency_per_key", "rate_limit_per_min",
-                         "max_duration_seconds", "budget_usd")
+                         "max_duration_seconds")
 
 
 def _decorator_limits(reg) -> dict[str, Any]:
@@ -490,6 +489,8 @@ def _sync_decorator_limits(api: APIClient, agent_id: str, reg) -> None:
         stored = {}
     changed = {k: v for k, v in _decorator_limits(reg).items()
                if stored.get(k) != v}
+    if stored.get("budget_usd") is not None:
+        changed["budget_usd"] = None  # a plan-71 leftover; nothing reads it
     if not changed:
         return
     api.update_agent(agent_id, config=changed)
@@ -520,8 +521,6 @@ def _find_or_create_agent(api: APIClient, project_id: str, reg) -> str:
         "model": reg.model,
         "max_steps": reg.max_steps,
     }
-    if reg.budget_usd is not None:
-        config["budget_usd"] = reg.budget_usd
 
     result = api.create_agent(
         project_id=project_id,
@@ -1303,6 +1302,11 @@ def deploy(
         failed_deploys: list[tuple[str, str]] = []
         for reg in agents:
             click.echo(f"\nDeploying {reg.name}...")
+            if getattr(reg, "budget_usd", None) is not None:
+                # Said here, not only as a warning: a FutureWarning raised
+                # while importing the customer's module is easy to miss.
+                click.echo(f"  Note: budget_usd={reg.budget_usd} is ignored — Papayya "
+                           "tracks spend but never caps it (nothing pauses on a budget).")
 
             # Resolve agent ID
             if agent_id and len(agents) == 1:
@@ -1880,58 +1884,31 @@ def replay_cmd(
 
 @main.command("resume")
 @click.argument("run_id")
-@click.option("--budget", "budget_usd", type=float, default=None,
-              help="New budget, in dollars. For a run: the new total for the "
-                   "whole run. For an item paused at its own cap: the item's "
-                   "new cap. Must be above what is already spent.")
-@click.option("--no-budget", "lift_budget", is_flag=True,
-              help="Remove a run's budget cap and continue.")
 @click.pass_context
-def resume_cmd(ctx: click.Context, run_id: str, budget_usd: float | None,
-               lift_budget: bool) -> None:
-    """Resume a run or item a fence stopped.
+def resume_cmd(ctx: click.Context, run_id: str) -> None:
+    """Resume an item a fence stopped.
 
     \b
       papayya resume <item-run-id>                       # a degraded-streak pause
-      papayya resume <run-id> --budget 1.00              # a run over its budget
-      papayya resume <run-id> --no-budget                #   ...with the cap removed
-      papayya resume <item-run-id> --budget 0.50         # an item at its own cap
 
     The verb for work something DECIDED to stop, as distinct from `replay`,
     which is the verb for work that ENDED badly. The server refuses each on
-    the other's states.
-
-    A BUDGET PAUSE NEEDS A NEW BUDGET. The fence compares what has been spent
-    with the cap, so continuing under the same cap stops again on the next
-    step — the server refuses that, and says what the numbers are. A run that
-    went over its budget is resumed as a whole: every item it stopped
-    continues from its last saved step, and every item it held back starts.
+    the other's states. (Budgets never pause anything — plan 72 — so there is
+    no budget to raise here.)
     """
-    if budget_usd is not None and lift_budget:
-        click.echo("Error: pass --budget or --no-budget, not both.", err=True)
-        sys.exit(2)
     scope = _env_scope(ctx.obj)
     config = APIConfig(api_key=_require_api_key(scope), base_url=scope.base_url)
     api = APIClient(config)
     try:
-        # One id, two nouns (plan 71): an ITEM is tried first, and a 404 there
-        # means the id is a RUN — the same routing `papayya status` uses.
-        # --no-budget only means something for a run (an item's own cap can
-        # be raised, not removed), so it goes there directly.
-        if lift_budget:
-            _resume_submission(api, run_id, None, True)
-            return
         try:
-            result = api.resume_run(run_id, budget_usd=budget_usd)
+            result = api.resume_run(run_id)
         except PapayyaAPIError as exc:
             if getattr(exc, "status", None) == 404:
-                _resume_submission(api, run_id, budget_usd, lift_budget)
-                return
+                click.echo(f"Error: no item {run_id}", err=True)
+                sys.exit(1)
             if getattr(exc, "status", None) == 409:
                 msg = _api_message(exc)
                 click.echo(f"Error: {msg}", err=True)
-                # Only the "not paused" refusal points at replay; a budget
-                # refusal already carries its own command.
                 if "only paused" in msg:
                     click.echo(
                         f"  A run that ENDED badly is replayed, not resumed:\n"
@@ -1944,8 +1921,6 @@ def resume_cmd(ctx: click.Context, run_id: str, budget_usd: float | None,
 
         click.echo(f"Resumed: {result.get('run_id', run_id)}")
         click.echo(f"  Status: {result.get('status', 'unknown')}")
-        if budget_usd is not None:
-            click.echo(f"  Budget: raised to ${budget_usd:.2f}")
 
         # THE TWO NUMBERS, and why both are printed rather than a cheerful
         # "resumed". `reexecuting=0` means this will produce exactly what it
@@ -1955,7 +1930,7 @@ def resume_cmd(ctx: click.Context, run_id: str, budget_usd: float | None,
         reexecuting = result.get("reexecuting", 0)
         if result.get("redriven"):
             click.echo(f"  Re-executing: {reexecuting} step(s) the fence objected to")
-            if not reexecuting and budget_usd is None:
+            if not reexecuting:
                 click.echo(
                     "  Nothing will be re-executed, so this will produce what it "
                     "produced before.\n"
@@ -1985,40 +1960,6 @@ def _api_message(exc: PapayyaAPIError) -> str:
     except (ValueError, AttributeError):
         msg = None
     return msg or text
-
-
-def _resume_submission(api: APIClient, run_id: str, budget_usd: float | None,
-                       lift_budget: bool) -> None:
-    """Resume a RUN (a submission) its budget paused — plan 71."""
-    if budget_usd is None and not lift_budget:
-        run = api.get_run_v2(run_id)
-        if run is None:
-            click.echo(f"Error: no run or item {run_id}", err=True)
-            sys.exit(1)
-        budget = run.get("budget") or {}
-        spent = budget.get("consumed_usd") or 0
-        click.echo(
-            f"Error: {run_id} is a run, and a run is paused by its budget — say what the budget "
-            f"is now (${spent:.2f} spent so far):\n"
-            f"    papayya resume {run_id} --budget <new total>\n"
-            f"    papayya resume {run_id} --no-budget",
-            err=True,
-        )
-        sys.exit(2)
-    try:
-        result = api.resume_run_v2(run_id, budget_usd=budget_usd, lift_budget=lift_budget)
-    except PapayyaAPIError as exc:
-        click.echo(f"Error: {_api_message(exc)}", err=True)
-        sys.exit(1)
-    budget = result.get("budget") or {}
-    limit = budget.get("limit_usd")
-    spent = budget.get("consumed_usd") or 0
-    click.echo(f"Resumed run: {run_id}")
-    click.echo(f"  Budget: ${spent:.2f} spent of "
-               + (f"${limit:.2f}" if limit is not None else "no cap"))
-    click.echo(f"  Continuing: {result.get('resumed', 0)} item(s) from their last saved step")
-    click.echo(f"  Starting:   {result.get('unparked', 0)} item(s) that had not started")
-    click.echo(f"\nNext:\n  papayya status {run_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -3199,11 +3140,6 @@ def agents_update(
 # schedules — hosted cron schedules over agents
 # ---------------------------------------------------------------------------
 
-def _dollars_to_cents(dollars: float | None) -> int | None:
-    """$X.YZ → cents (int). None passes through."""
-    return None if dollars is None else int(round(dollars * 100))
-
-
 @main.group()
 def schedules() -> None:
     """Cron schedules (create, list, get, update, enable/disable, delete)."""
@@ -3214,7 +3150,8 @@ def schedules() -> None:
 @click.option("--cron", required=True, help="Cron expression (e.g. '0 */6 * * *')")
 @click.option("--timezone", default=None, help="IANA timezone (e.g. 'America/Toronto')")
 @click.option("--input", "input_str", default=None, help="Run input passed each time the schedule fires")
-@click.option("--budget", type=float, default=None, help="Per-run budget cap in whole dollars")
+@click.option("--budget", type=float, default=None, hidden=True,
+              help="REFUSED — budgets never pause anything (plan 72).")
 @click.pass_context
 def schedules_create(
     ctx: click.Context,
@@ -3230,6 +3167,9 @@ def schedules_create(
     ``@agent(name=..., max_steps=N)``. The flag existed, was stored, and was
     never applied; the server now rejects the field.
     """
+    if budget is not None:
+        click.echo(f"Error: {_BUDGET_REFUSAL}", err=True)
+        sys.exit(2)
     client = _make_papayya_client(ctx)
     try:
         sched = client.schedules.create(
@@ -3237,7 +3177,6 @@ def schedules_create(
             cron,
             timezone=timezone,
             input=input_str,
-            budget_cents=_dollars_to_cents(budget),
         )
     except PapayyaAPIError as e:
         click.echo(f"Error: {e}", err=True)
@@ -3289,7 +3228,8 @@ def schedules_get(ctx: click.Context, schedule_id: str) -> None:
 @click.option("--cron", default=None, help="New cron expression")
 @click.option("--timezone", default=None, help="New timezone")
 @click.option("--input", "input_str", default=None, help="New run input")
-@click.option("--budget", type=float, default=None, help="New per-run budget cap (whole dollars)")
+@click.option("--budget", type=float, default=None, hidden=True,
+              help="REFUSED — budgets never pause anything (plan 72).")
 @click.pass_context
 def schedules_update(
     ctx: click.Context,
@@ -3303,6 +3243,9 @@ def schedules_update(
 
     No --max-steps — see `schedules create`.
     """
+    if budget is not None:
+        click.echo(f"Error: {_BUDGET_REFUSAL}", err=True)
+        sys.exit(2)
     patch: dict[str, Any] = {}
     if cron is not None:
         patch["cron"] = cron
@@ -3310,11 +3253,9 @@ def schedules_update(
         patch["timezone"] = timezone
     if input_str is not None:
         patch["input"] = input_str
-    if budget is not None:
-        patch["budget_cents"] = _dollars_to_cents(budget)
 
     if not patch:
-        click.echo("Error: pass at least one of --cron / --timezone / --input / --budget", err=True)
+        click.echo("Error: pass at least one of --cron / --timezone / --input", err=True)
         sys.exit(1)
 
     client = _make_papayya_client(ctx)
@@ -4112,8 +4053,6 @@ def _run_cloud(
     scope = _env_scope(ctx.obj)
     resolved_key = _require_api_key(scope)
 
-    budget_cents = int(reg.budget_usd * 100) if reg.budget_usd is not None else 500
-
     config = APIConfig(api_key=resolved_key, base_url=scope.base_url)
     api = APIClient(config)
 
@@ -4130,7 +4069,6 @@ def _run_cloud(
             # returned "Hello, world!". The two execution paths have to agree.
             input_data=_coerce_input(input_text),
             max_steps=reg.max_steps,
-            budget_cents=budget_cents,
             item_id=item_id,
             partition_key=partition_key,
         )
@@ -4324,33 +4262,7 @@ def _echo_submission_status(api: "APIClient", run_id: str,
                   + (f", {run.get('paused_count')} paused" if run.get("paused_count") else "")
                   if run.get("status") not in ("completed",) else ""))
     click.echo(f"Cost:    {_fmt_run_cost(run)}")
-    _echo_run_budget(run, run_id)
     click.echo(f"\nItems in this run:  papayya items list --run {run_id}")
-
-
-def _echo_run_budget(run: dict[str, Any], run_id: str) -> None:
-    """The run's budget, when it declared one (plan 71).
-
-    The spend is an ESTIMATE — tokens × the project's rate card — so it says
-    so, and when some of the run's items are unpriced it says the cap cannot
-    see them: a cap that silently ignores the model a customer actually uses
-    is 095's first objection to enforcing this at all.
-    """
-    budget = run.get("budget") or {}
-    limit = budget.get("limit_usd")
-    if limit is None:
-        return
-    spent = budget.get("consumed_usd") or 0
-    line = f"Budget:  ${spent:.2f} of ${limit:.2f} (estimated from your rate card)"
-    if budget.get("paused_at"):
-        line += " — PAUSED"
-    click.echo(line)
-    unpriced = run.get("unpriced_item_count") or 0
-    if unpriced:
-        click.echo(f"         {unpriced} item(s) used a model with no rate-card entry; "
-                   "the budget cannot see what they spent (papayya rate-card set).")
-    if budget.get("paused_at"):
-        click.echo(f"         Resume it:  papayya resume {run_id} --budget <new total>")
 
 
 def _fmt_run_cost(run: dict[str, Any]) -> str:
@@ -4456,11 +4368,7 @@ def status(ctx: click.Context, run_id: str) -> None:
             )
 
         spent = result.get("budget_consumed_usd") or 0
-        limit = result.get("budget_limit_usd")
-        click.echo(
-            f"Cost:    {_fmt_cost(result, spent)}"
-            + (f" of {_fmt_usd(limit)} budget" if limit else "")
-        )
+        click.echo(f"Cost:    {_fmt_cost(result, spent)}")
     finally:
         api.close()
 
@@ -5023,15 +4931,24 @@ def runs_list(ctx: click.Context, agent_slug: str | None, item_id: str | None,
         )
 
 
+_BUDGET_REFUSAL = (
+    "--budget is not a control: Papayya tracks spend but never caps it — "
+    "nothing pauses or stops on a budget (plan 72). The cost is shown on every "
+    "run and item: `papayya status <id>`.")
+
+
 def _refuse_unwired_submit_flags(
     *, concurrency_cap: int | None, name: str | None, callback_url: str | None,
+    budget_dollars: float | None = None,
 ) -> None:
-    """Refuse the three `runs submit` flags nothing reads (plan 53 S4).
+    """Refuse the `runs submit` flags nothing reads (plan 53 S4; --budget, plan 72).
 
     Each message says what the flag would need and what to do instead, because
     a refusal that only says "no" moves the dead end rather than removing it.
     """
     problems: list[str] = []
+    if budget_dollars is not None:
+        problems.append(_BUDGET_REFUSAL)
     if concurrency_cap is not None:
         # MEASURED, not asserted. 20 items of an 800ms agent on the compose
         # stack: 17.1s with one worker, 4.2s with four — linear, because
@@ -5076,11 +4993,8 @@ def _refuse_unwired_submit_flags(
 @runs.command("submit")
 @click.option("--agent", "agent_id", required=True, help="Agent ID to run each item against")
 @click.option("--file", "file_path", required=True, type=click.Path(exists=False), help="JSONL file — one item per line, e.g. {\"input\": ..., \"metadata\"?: ...}")
-@click.option("--budget", "budget_dollars", type=float, default=None, help="Budget for the whole run, in dollars. When the run's estimated "
-                   "spend (tokens × your rate card) passes it, the run pauses: "
-                   "nothing new starts, items in flight stop at their next "
-                   "step, and `papayya resume <run-id> --budget N` continues. "
-                   "Separate from @agent(budget_usd=...), which caps each item.")
+@click.option("--budget", "budget_dollars", type=float, default=None, hidden=True,
+              help="REFUSED — budgets never pause anything (plan 72).")
 @click.option("--concurrency", "concurrency_cap", type=int, default=None,
               help="NOT IMPLEMENTED — refused rather than silently dropped. "
                    "Throughput comes from the size of the worker pool.")
@@ -5110,19 +5024,16 @@ def runs_submit(
     """
     # REFUSED, NOT DROPPED (plan 47 S4/S7, closed in plan 53).
     #
-    # `--budget` was the fourth flag in this family and the one that cost
-    # money: parsed, put on the request struct, and never read by the handler,
-    # so a customer capping a 200-item run at $2 got 200 x $5 of headroom. It
-    # is wired now. These three are not, and accepting them is the same defect
-    # with a cheaper blast radius — the customer believes they have a lever.
+    # `--budget` joined this family in plan 72: budgets are no longer part of
+    # the product's mechanics, and accepting the flag would be the same defect
+    # — the customer believes they have a lever.
     #
     # Refusing is plan 47's own stated fallback ("either wire them or reject
     # them at the CLI"), and the message names what each would actually take,
     # because "not implemented" without a way forward is a dead end.
     _refuse_unwired_submit_flags(
-        concurrency_cap=concurrency_cap, name=name, callback_url=callback_url)
-
-    budget_cents_cap = int(round(budget_dollars * 100)) if budget_dollars is not None else None
+        concurrency_cap=concurrency_cap, name=name, callback_url=callback_url,
+        budget_dollars=budget_dollars)
 
     client = _make_papayya_client(ctx)
     try:
@@ -5130,7 +5041,6 @@ def runs_submit(
             agent_id=agent_id,
             items=_iter_jsonl_items(file_path),
             name=name,
-            budget_cents_cap=budget_cents_cap,
             concurrency_cap=concurrency_cap,
             callback_url=callback_url,
             idempotency_key=idempotency_key,

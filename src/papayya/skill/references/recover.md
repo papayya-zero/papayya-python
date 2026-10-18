@@ -22,7 +22,7 @@ Classify each bad item before choosing a verb — they are different verbs:
 |---|---|---|
 | status `failed` | raised through all its retries (read `error`; the step that raised may not appear in `logs`) | `replay` (one item) / `release` (a cohort) |
 | status `completed`, outcome `degraded` or `failed` | ran, returned, **didn't work** | same — `replay` / `release` |
-| status `paused` | a fence stopped it (budget, degraded streak) — it didn't end | `resume` |
+| status `paused` | a fence stopped it (a degraded streak, provider credit) — it didn't end | `resume` |
 | status `completed`, outcome `ok`, but the user says it's wrong | a human judged it — Papayya's checks didn't | record a signal, then `pull --flagged` (§6) |
 | status `queued` / `running` for a long time | not a failure yet | `status` shows how long; check workers / caps before acting |
 
@@ -109,14 +109,9 @@ papayya replay <run-id> --tenant acme
 
 # Something a fence paused:
 papayya resume <item-run-id>                       # a degraded streak
-papayya resume <run-id> --budget <new total>       # a run over its budget (--no-budget lifts it)
-papayya resume <item-run-id> --budget <new cap>    # an item over its own cap
 ```
 
-A budget pause is always resumed with a new budget — the same cap would stop
-it again on the next step, and the server refuses that. The new number is the
-user's decision. An item stopped by its run's budget is resumed with the run,
-not on its own; the refusal names the run id.
+Nothing pauses on spend — there are no budgets to raise.
 
 - **`--latest` means "on the code I just deployed".** Without it, each item
   replays on the version it originally ran — right for a transient failure

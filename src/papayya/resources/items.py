@@ -95,8 +95,9 @@ class Items:
             body["model"] = model
         if max_steps:
             body["max_steps"] = max_steps
-        if budget_cents:
-            body["budget_cents"] = budget_cents
+        if budget_cents is not None:
+            from papayya._budget import warn_ignored
+            warn_ignored("items.create(budget_cents=)")
         if callback_url:
             body["callback_url"] = callback_url
         # Sub-runs lineage (Layer 3 #7 Phase 2). Explicit kwarg wins;

@@ -86,9 +86,10 @@ def test_all_three_are_reported_together(monkeypatch, items):
     assert result.output.count("is not implemented") == 3
 
 
-def test_budget_is_not_refused(monkeypatch, items):
-    """The one in this family that IS wired must still go through — a refusal
-    list that over-reaches would delete a shipped money-safety feature."""
+def test_budget_is_refused(monkeypatch, items):
+    """Plan 72: budgets are not part of the product's mechanics. --budget was
+    the one flag in this family that WAS wired; now it is refused like the
+    others, with the reason, and nothing is sent."""
     sent: list = []
 
     class _Runs:
@@ -106,5 +107,6 @@ def test_budget_is_not_refused(monkeypatch, items):
     result = CliRunner().invoke(
         main, ["runs", "submit", "--agent", "a1", "--file", items, "--budget", "2"])
 
-    assert result.exit_code == 0, result.output
-    assert sent and sent[0]["budget_cents_cap"] == 200
+    assert result.exit_code == 2
+    assert "never caps it" in result.output
+    assert sent == []

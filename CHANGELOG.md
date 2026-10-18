@@ -4,13 +4,15 @@ All notable changes to the `papayya` Python package.
 
 ## Unreleased
 
-**`runs submit --budget` is enforced (plan 71).** A run whose estimated spend
-passes its budget pauses as a whole; `papayya resume <run-id> --budget N` (or
-`--no-budget`) continues it, and `papayya resume <item-run-id> --budget N`
-raises an item's own cap. A budget pause is never resumed under the same cap
-— it would stop again on the next step. `papayya status` prints the budget.
-`deploy` now syncs `@agent(budget_usd=)` on every deploy, not only the first.
-Requires a control plane at migration 115.
+**Budgets are not part of Papayya's mechanics (plan 72; replaces plan 71's
+unreleased run budget).** Spend is tracked and shown per item and per run;
+nothing pauses, defers or stops on it. `@agent(budget_usd=)` and the client
+kwargs (`runs.create(budget_cents_cap=)`, `items.create(budget_cents=)`,
+`schedules.create/update(budget_cents=)`) are accepted, warned about once
+(`FutureWarning`) and not sent; `deploy` says so and clears a budget an earlier
+deploy left on the agent. `runs submit --budget` and `schedules create/update
+--budget` are refused with the reason. `papayya resume` takes no budget.
+`papayya run` no longer sends a $5 per-item cap.
 
 **A model call that declined, or answered nothing, now grades `degraded`.**
 `@papayya.llm` / `run.llm_step` inspected only the stop reason, so an OpenAI

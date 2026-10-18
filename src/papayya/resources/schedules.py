@@ -8,7 +8,7 @@ if TYPE_CHECKING:
 class Schedules:
     """Hosted cron schedules.
 
-    A schedule owns *when* an agent runs, plus the input and the budget for
+    A schedule owns *when* an agent runs, plus the input for
     each fire. It does not own the agent's step ceiling: ``max_steps`` lives
     on ``@agent(name=..., max_steps=N)`` in the deployed bundle, which is what
     the worker actually reads. The parameter used to be accepted here and
@@ -32,8 +32,9 @@ class Schedules:
             body["timezone"] = timezone
         if input:
             body["input"] = input
-        if budget_cents:
-            body["budget_cents"] = budget_cents
+        if budget_cents is not None:
+            from papayya._budget import warn_ignored
+            warn_ignored("schedules.create(budget_cents=)")
         return self._api._request("POST", f"/v1/agents/{agent_id}/schedules", json=body)
 
     def list(self, agent_id: str | None = None) -> list[dict[str, Any]]:
@@ -53,7 +54,8 @@ class Schedules:
         if "input" in kwargs:
             body["input"] = kwargs["input"]
         if "budget_cents" in kwargs:
-            body["budget_cents"] = kwargs["budget_cents"]
+            from papayya._budget import warn_ignored
+            warn_ignored("schedules.update(budget_cents=)")
         if "enabled" in kwargs:
             body["enabled"] = kwargs["enabled"]
         return self._api._request("PATCH", f"/v1/schedules/{schedule_id}", json=body)

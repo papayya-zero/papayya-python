@@ -81,29 +81,23 @@ def _write_jsonl(tmp_path: Path, rows: list[dict[str, Any]]) -> Path:
     return p
 
 
-def test_submit_converts_budget_dollars_to_cents_and_streams_file(
-    fake_client: _FakeClient, tmp_path: Path
-) -> None:
+def test_submit_streams_file(fake_client: _FakeClient, tmp_path: Path) -> None:
     """Plan 53 S4: this test used to pass `--concurrency 10 --name "lead
     enrichment"` and assert they reached create_stream — pinning the FORWARDING
     of two flags the server drops on the floor. A test that asserts plumbing
     rather than effect is how "accepted and ignored" survives a suite; both are
-    refused at the CLI now and are asserted in test_submit_unwired_flags.py."""
+    refused at the CLI now and are asserted in test_submit_unwired_flags.py.
+    `--budget` joined them in plan 72."""
     file_ = _write_jsonl(tmp_path, [{"input": "a"}, {"input": "b"}, {"input": "c"}])
 
-    result = _run([
-        "runs", "submit",
-        "--agent", "agent-1",
-        "--file", str(file_),
-        "--budget", "20",
-    ])
+    result = _run(["runs", "submit", "--agent", "agent-1", "--file", str(file_)])
     assert result.exit_code == 0, result.output
 
     method, kwargs = fake_client.runs.calls[-1]
     assert method == "create_stream"
     assert kwargs["agent_id"] == "agent-1"
     assert kwargs["items"] == [{"input": "a"}, {"input": "b"}, {"input": "c"}]
-    assert kwargs["budget_cents_cap"] == 2000  # $20 → 2000¢
+    assert "budget_cents_cap" not in kwargs
     assert kwargs["callback_url"] is None
     assert kwargs["idempotency_key"] is None
     assert "Run submitted: batch-xyz" in result.output
@@ -118,25 +112,8 @@ def test_submit_without_optional_flags_passes_none(
     assert result.exit_code == 0
 
     _, kwargs = fake_client.runs.calls[-1]
-    assert kwargs["budget_cents_cap"] is None
     assert kwargs["concurrency_cap"] is None
     assert kwargs["name"] is None
-
-
-def test_submit_rounds_fractional_dollars_to_nearest_cent(
-    fake_client: _FakeClient, tmp_path: Path
-) -> None:
-    """$0.5 → 50¢; makes sure we don't silently truncate fractional budgets."""
-    file_ = _write_jsonl(tmp_path, [{"input": "a"}])
-    result = _run([
-        "runs", "submit",
-        "--agent", "a",
-        "--file", str(file_),
-        "--budget", "0.5",
-    ])
-    assert result.exit_code == 0
-    _, kwargs = fake_client.runs.calls[-1]
-    assert kwargs["budget_cents_cap"] == 50
 
 
 def test_submit_errors_on_missing_file(fake_client: _FakeClient) -> None:

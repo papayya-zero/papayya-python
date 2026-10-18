@@ -654,7 +654,10 @@ def agent(
         instructions: System prompt / instructions (display only).
         tools: Optional list of ToolDefinition objects.
         max_steps: Max LLM calls per run (enforced by the runtime shim).
-        budget_usd: Per-run budget cap.
+        budget_usd: IGNORED. Budgets are not part of Papayya's mechanics
+            (plan 72): spend is tracked and shown, never capped. Accepted, in
+            the same position, so existing code keeps running; ``papayya
+            deploy`` says it is ignored.
         max_duration_seconds: Wall-clock soft timeout for one invocation
             of the agent fn, enforced by the runtime worker (ADR-0002 #2).
             On the hosted pool ``papayya deploy`` stores it on the agent and
@@ -1009,8 +1012,6 @@ class Agent:
                 "tools": [t.to_schema() for t in self.tools],
             },
         }
-        if self.budget_usd is not None:
-            defn["config"]["budget_usd"] = self.budget_usd
         if self.project_id:
             defn["project_id"] = self.project_id
         return defn
@@ -1026,7 +1027,7 @@ class Agent:
         return {t.name: t for t in self.tools}
 
     @property
-    def budget_cents(self) -> int:
-        if self.budget_usd is None:
-            return 500  # default $5
-        return int(self.budget_usd * 100)
+    def budget_cents(self) -> None:
+        """Always None: budgets are not part of Papayya's mechanics (plan 72).
+        Kept so code that reads it does not break."""
+        return None

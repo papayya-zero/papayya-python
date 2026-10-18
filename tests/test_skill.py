@@ -89,6 +89,19 @@ def test_frontmatter_is_agent_skills_shaped():
     assert desc and len(desc.group(1)) <= 1024
 
 
+def test_no_budget_is_taught_as_a_control():
+    """Plan 72: budgets are not part of the product's mechanics. `runs submit`
+    and `schedules` still DECLARE --budget (hidden, to refuse it with the
+    reason), so the command check above would pass a taught `--budget`; this
+    catches it."""
+    for source, text in _skill_texts().items():
+        for inv in _papayya_invocations(text):
+            assert "--budget" not in inv and "--no-budget" not in inv, (
+                f"{source}: `{inv}` teaches a budget flag")
+        assert not re.search(r"budget_usd=\d", text), (
+            f"{source}: teaches @agent(budget_usd=) as a cap")
+
+
 @pytest.mark.parametrize("source,invocation", _all_invocations())
 def test_every_taught_command_exists(source: str, invocation: str):
     if "<cmd>" in invocation:

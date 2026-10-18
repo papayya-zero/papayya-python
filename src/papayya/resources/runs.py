@@ -91,14 +91,15 @@ class Runs:
         streams NDJSON and has no item ceiling (only a 1 GiB byte guard).
 
         Each item is ``{"input": <any>, "metadata"?: <any>}``. Items
-        inherit the agent's configured budget/max_steps; per-item
+        inherit the agent's configured max_steps; per-item
         overrides are deliberately not supported.
         """
         body: dict[str, Any] = {"agent_id": agent_id, "items": items}
         if name is not None:
             body["name"] = name
         if budget_cents_cap is not None:
-            body["budget_cents_cap"] = budget_cents_cap
+            from papayya._budget import warn_ignored
+            warn_ignored("runs.create(budget_cents_cap=)")
         if concurrency_cap is not None:
             body["concurrency_cap"] = concurrency_cap
         if callback_url is not None:
@@ -130,7 +131,8 @@ class Runs:
         if name is not None:
             header["name"] = name
         if budget_cents_cap is not None:
-            header["budget_cents_cap"] = budget_cents_cap
+            from papayya._budget import warn_ignored
+            warn_ignored("runs.create_stream(budget_cents_cap=)")
         if concurrency_cap is not None:
             header["concurrency_cap"] = concurrency_cap
         if callback_url is not None:

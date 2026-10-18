@@ -82,14 +82,13 @@ def _run(args: list[str]) -> Any:
     return CliRunner().invoke(cli_module.main, args, catch_exceptions=False)
 
 
-def test_create_converts_budget_dollars_to_cents(fake_client: _FakeClient) -> None:
+def test_create_forwards_fields(fake_client: _FakeClient) -> None:
     result = _run([
         "schedules", "create",
         "--agent", "agent-1",
         "--cron", "0 */6 * * *",
         "--timezone", "America/Toronto",
         "--input", "hello",
-        "--budget", "5",
     ])
     assert result.exit_code == 0, result.output
     method, kwargs = fake_client.schedules.calls[-1]
@@ -98,8 +97,19 @@ def test_create_converts_budget_dollars_to_cents(fake_client: _FakeClient) -> No
     assert kwargs["cron"] == "0 */6 * * *"
     assert kwargs["timezone"] == "America/Toronto"
     assert kwargs["input"] == "hello"
-    assert kwargs["budget_cents"] == 500  # $5 → 500¢
+    assert "budget_cents" not in kwargs
     assert "max_steps" not in kwargs
+
+
+def test_budget_is_refused_not_dropped(fake_client: _FakeClient) -> None:
+    """Plan 72: budgets never pause anything, so --budget is refused with the
+    reason rather than accepted and ignored."""
+    for cmd in (["schedules", "create", "--agent", "a", "--cron", "* * * * *"],
+                ["schedules", "update", "s1", "--cron", "* * * * *"]):
+        result = CliRunner().invoke(cli_module.main, [*cmd, "--budget", "5"])
+        assert result.exit_code == 2
+        assert "never caps it" in result.output
+    assert fake_client.schedules.calls == []
 
 
 def test_max_steps_is_not_a_schedule_flag() -> None:
@@ -136,14 +146,13 @@ def test_update_sends_only_provided_fields(fake_client: _FakeClient) -> None:
     result = _run([
         "schedules", "update", "s1",
         "--cron", "*/15 * * * *",
-        "--budget", "10",
     ])
     assert result.exit_code == 0, result.output
     method, kwargs = fake_client.schedules.calls[-1]
     assert method == "update"
     assert kwargs["schedule_id"] == "s1"
     assert kwargs["cron"] == "*/15 * * * *"
-    assert kwargs["budget_cents"] == 1000
+    assert "budget_cents" not in kwargs
     assert "timezone" not in kwargs
     assert "input" not in kwargs
 

@@ -42,31 +42,16 @@ RESUME_REDRIVEN = {
 
 
 class _FakeAPI:
-    def __init__(self, resume: dict[str, Any] | Exception,
-                 run_v2: dict[str, Any] | None = None,
-                 resume_v2: dict[str, Any] | Exception | None = None):
+    def __init__(self, resume: dict[str, Any] | Exception):
         self._resume = resume
-        self._run_v2 = run_v2
-        self._resume_v2 = resume_v2
         self.closed = False
-        self.item_budget: float | None = None
-        self.v2_calls: list[dict[str, Any]] = []
 
-    def resume_run(self, run_id: str, *, budget_usd: float | None = None) -> dict[str, Any]:
-        self.item_budget = budget_usd
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        # No budget kwarg (plan 72): the real method has none, so a CLI that
+        # still passed one would fail here, not in the field.
         if isinstance(self._resume, Exception):
             raise self._resume
         return self._resume
-
-    def get_run_v2(self, run_id: str) -> dict[str, Any] | None:
-        return self._run_v2
-
-    def resume_run_v2(self, run_id: str, *, budget_usd: float | None = None,
-                      lift_budget: bool = False) -> dict[str, Any]:
-        self.v2_calls.append({"budget_usd": budget_usd, "lift_budget": lift_budget})
-        if isinstance(self._resume_v2, Exception):
-            raise self._resume_v2
-        return self._resume_v2 or {}
 
     def close(self) -> None:
         self.closed = True
@@ -150,59 +135,21 @@ def test_wait_does_not_stop_on_states_that_move_by_themselves():
         assert state not in _RUN_WAIT_STOP_STATES, state
 
 
-# --- plan 71: a budget pause needs a budget ------------------------------ #
-
-NOT_AN_ITEM = PapayyaAPIError(404, "durable run not found")
-PAUSED_RUN = {"id": RUN_ID, "status": "paused",
-              "budget": {"limit_usd": 0.25, "consumed_usd": 0.31, "paused_at": "2026-09-30T00:00:00Z"}}
-RESUMED_RUN = {"id": RUN_ID, "status": "running", "resumed": 2, "unparked": 5,
-               "budget": {"limit_usd": 1.0, "consumed_usd": 0.31}}
-
+# --- plan 72: budgets never pause anything, so resume takes none ---------- #
 
 def _cli(monkeypatch, fake, *args):
     monkeypatch.setattr(cli_module, "APIClient", lambda _config: fake)
     return CliRunner().invoke(main, ["resume", RUN_ID, *args])
 
 
-def test_a_run_id_routes_to_the_run_with_its_new_budget(monkeypatch):
-    fake = _FakeAPI(NOT_AN_ITEM, run_v2=PAUSED_RUN, resume_v2=RESUMED_RUN)
-    result = _cli(monkeypatch, fake, "--budget", "1.00")
-    assert result.exit_code == 0, result.output
-    assert fake.v2_calls == [{"budget_usd": 1.0, "lift_budget": False}]
-    assert "2 item(s) from their last saved step" in result.output
-    assert "5 item(s) that had not started" in result.output
-    assert "$0.31 spent of $1.00" in result.output
+def test_resume_takes_no_budget(monkeypatch):
+    for flag in (["--budget", "1.00"], ["--no-budget"]):
+        result = _cli(monkeypatch, _FakeAPI(RESUME_REDRIVEN), *flag)
+        assert result.exit_code != 0
+        assert "No such option" in result.output
 
 
-def test_a_run_without_a_stated_budget_is_told_what_to_type(monkeypatch):
-    fake = _FakeAPI(NOT_AN_ITEM, run_v2=PAUSED_RUN)
-    result = _cli(monkeypatch, fake)
-    assert result.exit_code != 0
-    assert fake.v2_calls == []
-    assert f"papayya resume {RUN_ID} --budget <new total>" in result.output
-    assert "$0.31 spent" in result.output
-
-
-def test_no_budget_goes_straight_to_the_run(monkeypatch):
-    fake = _FakeAPI(AssertionError("an item's cap cannot be removed"), resume_v2=RESUMED_RUN)
-    result = _cli(monkeypatch, fake, "--no-budget")
-    assert result.exit_code == 0, result.output
-    assert fake.v2_calls == [{"budget_usd": None, "lift_budget": True}]
-
-
-def test_an_items_budget_rides_the_item_resume(monkeypatch):
-    fake = _FakeAPI(RESUME_REDRIVEN)
-    result = _cli(monkeypatch, fake, "--budget", "0.50")
-    assert result.exit_code == 0, result.output
-    assert fake.item_budget == 0.5
-    assert "raised to $0.50" in result.output
-
-
-def test_a_budget_refusal_is_not_told_to_replay(monkeypatch):
-    """The replay hint is for 'not paused'. A budget 409 carries its own command."""
-    err = PapayyaAPIError(409, "this item stopped because its run went over the run's budget. "
-                               "Resume the run: papayya resume sub-1 --budget <new total>")
-    result = _cli(monkeypatch, _FakeAPI(err))
-    assert result.exit_code != 0
-    assert "papayya resume sub-1" in result.output
-    assert "papayya replay" not in result.output
+def test_an_unknown_id_says_so(monkeypatch):
+    result = _cli(monkeypatch, _FakeAPI(PapayyaAPIError(404, "durable run not found")))
+    assert result.exit_code == 1
+    assert f"no item {RUN_ID}" in result.output
