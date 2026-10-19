@@ -54,9 +54,10 @@ papayya runs submit --agent <agent-uuid> --file items.jsonl
 
 **Two kinds of run id.** The id `runs submit` prints is the *submission*; each
 item also gets its own run id (the `id` field in `items list`, and what
-`triage list` and `items get` print). `status`, `items list --run`, `pull --run`
-and `release --run` take the submission id. `logs`, `replay` and `pull --like`
-take an item's own run id.
+`triage` and `items get` print). `status` and `items list --run` take the
+submission id, and so does `--submission` on `verify` / `replay` / `dismiss`
+(everything that submission created). `logs`, `replay <id>` and
+`triage --like` take an item's own run id.
 Throughput is the number of workers, not a submit flag.
 
 **Spend is tracked, never capped.** `papayya status <run-id>` shows the run's
@@ -76,7 +77,7 @@ papayya items list --run <run-id>     # NDJSON, one item per line; --status fail
 papayya items list --item-prefix DOC-2001#   # every page of one document
 papayya items get T-1001              # one item, by the user's id
 papayya items stream <item-id>        # follow a running item's steps live
-papayya triage list                   # everything that needs attention
+papayya triage                        # everything that needs attention
 ```
 
 How to read them:
@@ -89,7 +90,7 @@ How to read them:
   report both lines. `runs list` shows only the status column.
 - `failed` means it raised through its retries; `status` and `logs` say why.
 - `paused` means a fence stopped it (a streak of degraded items, provider
-  credit) — that's `papayya resume`, see recover.md.
+  credit) — `papayya replay <id>` continues it in place, see recover.md.
 - `queued` for seconds is normal; `queued` for many minutes usually means no
   worker is running or a per-tenant cap is holding it. `status` says how long
   it has waited.

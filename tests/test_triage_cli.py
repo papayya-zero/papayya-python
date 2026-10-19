@@ -49,8 +49,8 @@ class _FakeRuns:
     def replay(self, run_id: str, **kwargs: Any) -> dict:
         return self._record("replay", run_id, **kwargs)
 
-    def dismiss(self, run_id: str) -> dict:
-        return self._record("dismiss", run_id)
+    def dismiss(self, run_id: str, **kwargs: Any) -> dict:
+        return self._record("dismiss", run_id, **kwargs)
 
     def acknowledge(self, run_id: str) -> dict:
         return self._record("acknowledge", run_id)
@@ -130,77 +130,53 @@ def test_triage_list_forwards_partition_key_and_tenant(monkeypatch) -> None:
     }]
 
 
-# ── retry (lane-dispatched) ──
+# ── retry / dismiss / acknowledge: pre-76 names for replay / dismiss ──
+#
+# Plan 76 moved the lane dispatch into the SDK (items.replay / items.dismiss
+# read the item's state; tests/test_recovery_verbs.py pins which endpoint each
+# state reaches). These subcommands are now hidden aliases: they must still
+# work, call the plan 76 verb, and say what it is called now.
 
-def test_triage_retry_dispatches_release_when_quarantine(monkeypatch) -> None:
+
+def test_triage_retry_is_replay_and_says_so(monkeypatch) -> None:
     runs = _FakeRuns(get_response={"status": "quarantine"})
-    client = _patch_client(monkeypatch, _FakeClient(runs))
+    _patch_client(monkeypatch, _FakeClient(runs))
 
     result = CliRunner().invoke(cli_module.main, ["triage", "retry", "r1"])
 
     assert result.exit_code == 0, result.output
-    names = [c[0] for c in runs.calls]
-    assert names == ["get", "release"]
-    assert "release" in result.output
+    assert [c[0] for c in runs.calls] == ["replay"]
+    assert "papayya replay r1" in result.output
 
 
-def test_triage_retry_dispatches_replay_on_dlq_lane(monkeypatch) -> None:
-    runs = _FakeRuns(get_response={"status": "failed"})
-    _patch_client(monkeypatch, _FakeClient(runs))
-
-    result = CliRunner().invoke(cli_module.main, ["triage", "retry", "r2"])
-
-    assert result.exit_code == 0, result.output
-    # Retry on a terminal row re-drives it; the server marks the source
-    # dlq_disposition='replayed' so it drains from the feed.
-    assert [c[0] for c in runs.calls] == ["get", "replay"]
-
-
-def test_triage_retry_replays_a_completed_but_degraded_run(monkeypatch) -> None:
-    """status='completed' is not the same as "worked" — a run completes with
-    degraded steps and lands in the dlq lane on worst_outcome_status. Retry
-    must reach it, which the pre-070 CLI refused to do."""
-    runs = _FakeRuns(get_response={"status": "completed"})
-    _patch_client(monkeypatch, _FakeClient(runs))
-
-    result = CliRunner().invoke(cli_module.main, ["triage", "retry", "r4"])
-
-    assert result.exit_code == 0, result.output
-    assert [c[0] for c in runs.calls] == ["get", "replay"]
-
-
-# ── dismiss (lane-dispatched) ──
-
-def test_triage_dismiss_dispatches_discard_when_quarantine(monkeypatch) -> None:
-    runs = _FakeRuns(get_response={"status": "quarantine"})
-    _patch_client(monkeypatch, _FakeClient(runs))
-
-    result = CliRunner().invoke(cli_module.main, ["triage", "dismiss", "r1"])
-
-    assert result.exit_code == 0, result.output
-    assert [c[0] for c in runs.calls] == ["get", "discard"]
-
-
-def test_triage_dismiss_dispatches_dismiss_on_dlq_lane(monkeypatch) -> None:
+def test_triage_dismiss_is_dismiss_and_says_so(monkeypatch) -> None:
     runs = _FakeRuns(get_response={"status": "failed"})
     _patch_client(monkeypatch, _FakeClient(runs))
 
     result = CliRunner().invoke(cli_module.main, ["triage", "dismiss", "r2"])
 
     assert result.exit_code == 0, result.output
-    assert [c[0] for c in runs.calls] == ["get", "dismiss"]
+    assert runs.calls == [("dismiss", "r2", {})]
+    assert "papayya dismiss r2" in result.output
 
 
-# ── acknowledge (dlq lane only) ──
-
-def test_triage_acknowledge_needs_no_lane_lookup(monkeypatch) -> None:
-    """Acknowledge is dlq-only — the quarantine lane deliberately doesn't
-    offer it (see deriveTriageRow's available_actions), so there is no lane
-    to dispatch on and the CLI skips the GET entirely."""
+def test_triage_acknowledge_is_dismiss_seen_and_says_so(monkeypatch) -> None:
     runs = _FakeRuns(get_response={"status": "failed"})
     _patch_client(monkeypatch, _FakeClient(runs))
 
     result = CliRunner().invoke(cli_module.main, ["triage", "acknowledge", "r5"])
 
     assert result.exit_code == 0, result.output
-    assert [c[0] for c in runs.calls] == ["acknowledge"]
+    assert runs.calls == [("dismiss", "r5", {"reason": "seen"})]
+    assert "--reason seen" in result.output
+
+
+def test_bare_triage_lists_the_inbox(monkeypatch) -> None:
+    triage = _FakeTriage([[{"id": "r9"}]])
+    _patch_client(monkeypatch, _FakeClient(_FakeRuns(), triage=triage))
+
+    result = CliRunner().invoke(cli_module.main, ["triage", "--kind", "dlq"])
+
+    assert result.exit_code == 0, result.output
+    assert triage.iter_calls[0]["kind"] == "dlq"
+    assert json.loads(result.output.strip()) == {"id": "r9"}

@@ -12,7 +12,7 @@ import contextlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import click
 
@@ -1613,6 +1613,77 @@ def _print_apply_result(result, *, api_base_url: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Plan 76 — four recovery verbs: triage, verify, replay, dismiss.
+#
+# Nine verbs reached four intents, and the right "run it again" verb depended
+# on a state the operator never saw (a paused item wanted `resume`, a
+# quarantined one `/release`, a failed one `replay`). Every verb now takes ONE
+# id or the SAME selection, and `replay` / `dismiss` read the state. The old
+# verbs still work, hidden from --help, and say what replaced them.
+# ---------------------------------------------------------------------------
+
+def _renamed(ctx: click.Context, message: str) -> None:
+    """Tell an operator typing a pre-76 verb what it is called now — unless
+    a plan 76 verb is the one calling it, in which case they typed the new
+    name and the note would be wrong."""
+    if ctx.meta.get("plan76_internal"):
+        return
+    click.echo(f"note: {message} (plan 76). The old name still works for now.",
+               err=True)
+
+
+def _invoke_quiet(ctx: click.Context, cmd: click.Command, **kwargs: Any) -> Any:
+    """Run a pre-76 command as the body of a plan 76 verb, without its
+    rename note. Context.meta is shared down the context chain."""
+    ctx.meta["plan76_internal"] = True
+    try:
+        return ctx.invoke(cmd, **kwargs)
+    finally:
+        ctx.meta.pop("plan76_internal", None)
+
+
+def _selection_options(f: Callable[..., Any]) -> Callable[..., Any]:
+    """The selection every recovery verb takes — the cohort predicate that
+    `triage`, the dashboard and the server already share. `--tenant` is
+    declared per command, because on one item it narrows a slice."""
+    options = [
+        click.option("--probe", "probe_id", default=None,
+                     help="A 'like this one' selection, from `papayya triage --like`."),
+        click.option("--drift-episode", "drift_episode", default=None,
+                     help="The items a detected change moved."),
+        click.option("--agent", default=None, help="Narrow to one agent slug."),
+        click.option("--submission", default=None,
+                     help="Everything one `runs submit` created (the id it printed)."),
+        click.option("--outcome", default=None,
+                     help="Narrow by verdict, e.g. not_ok."),
+        click.option("--flagged", is_flag=True, default=False,
+                     help="Only items a person flagged as wrong."),
+        click.option("--since", default=None, help="Window start (RFC3339)."),
+        click.option("--until", default=None, help="Window end (RFC3339)."),
+    ]
+    for opt in reversed(options):
+        f = opt(f)
+    return f
+
+
+def _picked(**terms: Any) -> dict[str, Any]:
+    return {k: v for k, v in terms.items() if v not in (None, False)}
+
+
+def _print_set_preview(verb: str, cohort: dict[str, Any]) -> None:
+    from papayya.cohort_diff import record_verdict
+
+    members = cohort.get("members") or []
+    total = cohort.get("total", len(members))
+    click.echo(f"Would {verb} {total} item(s):")
+    for m in members[:20]:
+        verdict = record_verdict(m.get("status"), m.get("worst_outcome_status"))
+        click.echo(f"  {m.get('item_id') or m.get('id')}  {verdict}")
+    if total > 20:
+        click.echo(f"  … and {total - 20} more")
+
+
+# ---------------------------------------------------------------------------
 # triage — unified Needs Attention feed across DLQ + quarantine
 #
 # v1→v2 cutover: the read feed is durable-backed. Both lanes are live —
@@ -1622,10 +1693,47 @@ def _print_apply_result(result, *, api_base_url: str) -> None:
 # every degraded run forever.
 # ---------------------------------------------------------------------------
 
-@main.group()
-def triage() -> None:
-    """Unified triage feed: list runs needing attention; retry/dismiss/
-    acknowledge dispatch to the right per-state endpoint client-side."""
+@main.group(invoke_without_command=True)
+@click.option("--partition-key", "partition_key", default=None,
+              help="Filter by the durable run's partition key")
+@click.option("--tenant", default=None, help="Alias for --partition-key")
+@click.option(
+    "--kind",
+    type=click.Choice(["all", "dlq", "quarantine"]),
+    default="all",
+    show_default=True,
+)
+@click.option("--limit", type=int, default=50, show_default=True,
+              help="Page size (server-clamped to [1,200])")
+@click.option("--like", "like_record", default=None,
+              help="What else is like this item? Proposes selections, each "
+                   "with its size and a --probe id for verify/replay/dismiss.")
+@click.pass_context
+def triage(
+    ctx: click.Context,
+    partition_key: str | None,
+    tenant: str | None,
+    kind: str,
+    limit: int,
+    like_record: str | None,
+) -> None:
+    """What needs a person.
+
+    \b
+      papayya triage                       # the inbox (NDJSON)
+      papayya triage --kind quarantine
+      papayya triage --like <item-id>      # what else is like this one?
+
+    Then, on one item or a selection: `papayya verify` to check a fix,
+    `papayya replay` to run it again, `papayya dismiss` to clear it.
+    """
+    if ctx.invoked_subcommand:
+        return
+    if like_record:
+        _invoke_quiet(ctx, pull_cmd, like_record=like_record)
+        return
+    ctx.invoke(triage_list, partition_key=partition_key, tenant=tenant,
+               kind=kind, limit=limit)
 
 
 @triage.command("list")
@@ -1678,7 +1786,7 @@ def triage_list(
 # the single description of what a row supports.
 
 
-@triage.command("retry")
+@triage.command("retry", hidden=True)
 @click.argument("run_id")
 @click.pass_context
 def triage_retry(ctx: click.Context, run_id: str) -> None:
@@ -1688,13 +1796,10 @@ def triage_retry(ctx: click.Context, run_id: str) -> None:
     mints a new run that re-drives the captured item (``/replay``) and marks
     the source ``dlq_disposition='replayed'`` so it leaves the feed.
     """
+    _renamed(ctx, f"`papayya triage retry` is now `papayya replay {run_id}`")
     client = _make_papayya_client(ctx)
     try:
-        run = client.items.get(run_id)
-        if run.get("status") == "quarantine":
-            out = client.items.release(run_id)
-        else:
-            out = client.items.replay(run_id)
+        out = client.items.replay(run_id)
         click.echo(json.dumps(out, indent=2))
     except PapayyaAPIError as e:
         click.echo(f"Error: {e}", err=True)
@@ -1703,7 +1808,7 @@ def triage_retry(ctx: click.Context, run_id: str) -> None:
         client.close()
 
 
-@triage.command("dismiss")
+@triage.command("dismiss", hidden=True)
 @click.argument("run_id")
 @click.pass_context
 def triage_dismiss(ctx: click.Context, run_id: str) -> None:
@@ -1712,13 +1817,10 @@ def triage_dismiss(ctx: click.Context, run_id: str) -> None:
     Quarantined: abandons the run (``/discard``). Degraded/failed: drains it
     from the feed without re-driving (``dlq_disposition='skipped'``).
     """
+    _renamed(ctx, f"`papayya triage dismiss` is now `papayya dismiss {run_id}`")
     client = _make_papayya_client(ctx)
     try:
-        run = client.items.get(run_id)
-        if run.get("status") == "quarantine":
-            out = client.items.discard(run_id)
-        else:
-            out = client.items.dismiss(run_id)
+        out = client.items.dismiss(run_id)
         click.echo(json.dumps(out, indent=2))
     except PapayyaAPIError as e:
         click.echo(f"Error: {e}", err=True)
@@ -1727,7 +1829,7 @@ def triage_dismiss(ctx: click.Context, run_id: str) -> None:
         client.close()
 
 
-@triage.command("acknowledge")
+@triage.command("acknowledge", hidden=True)
 @click.argument("run_id")
 @click.pass_context
 def triage_acknowledge(ctx: click.Context, run_id: str) -> None:
@@ -1737,9 +1839,11 @@ def triage_acknowledge(ctx: click.Context, run_id: str) -> None:
     (``dlq_disposition='acknowledged'``) without re-driving or declining it.
     Quarantine rows don't offer this — see `available_actions` on the row.
     """
+    _renamed(ctx, f"`papayya triage acknowledge` is now "
+                  f"`papayya dismiss {run_id} --reason seen`")
     client = _make_papayya_client(ctx)
     try:
-        out = client.items.acknowledge(run_id)
+        out = client.items.dismiss(run_id, reason="seen")
         click.echo(json.dumps(out, indent=2))
     except PapayyaAPIError as e:
         click.echo(f"Error: {e}", err=True)
@@ -1751,20 +1855,21 @@ def triage_acknowledge(ctx: click.Context, run_id: str) -> None:
 @main.command("replay")
 @click.argument("run_positional", required=False)
 @click.option("--run", "run_id", default=None,
-              help="Run ID to replay. Mints a new run that re-drives the "
-                   "original run's captured item.")
+              help="The item to run again (same as the positional id).")
 @click.option("--tenant", "tenant", default=None,
-              help="Replay only the run's slice whose partition_key "
-                   "(tenant) matches this value.")
+              help="One item: re-drive only its slice for this partition key. "
+                   "No item: a selection term.")
+@_selection_options
+@click.option("--include-triaged", is_flag=True, default=False,
+              help="Selection: include items someone already dealt with.")
 @click.option(
     "--latest",
     "latest",
     is_flag=True,
     default=False,
     help=(
-        "Replay on the agent's current version instead of the version "
-        "captured on the original run (ADR-0002 #7). Pre-#7 runs whose "
-        "agent_version is NULL always replay on latest."
+        "Run on the agent's current version instead of the version the item "
+        "first ran on (ADR-0002 #7)."
     ),
 )
 @click.option(
@@ -1772,10 +1877,7 @@ def triage_acknowledge(ctx: click.Context, run_id: str) -> None:
     "force",
     is_flag=True,
     default=False,
-    help=(
-        "Re-drive a clean run too. By default only a run that didn't work "
-        "(worst outcome != ok, or a failed/quarantined run) is replayable."
-    ),
+    help="One item: re-drive it even though it worked.",
 )
 @click.option(
     "--fresh",
@@ -1783,60 +1885,174 @@ def triage_acknowledge(ctx: click.Context, run_id: str) -> None:
     is_flag=True,
     default=False,
     help=(
-        "Re-execute every step instead of reusing the completed ones "
-        "(plan 58 U). What replay meant unconditionally before reuse existed, "
-        "and what anyone debugging nondeterminism wants. A version change "
-        "(--latest) already reuses nothing."
+        "One item: re-execute every step instead of reusing the completed "
+        "ones (plan 58 U). A version change (--latest) already reuses nothing."
     ),
 )
+@click.option("--dry-run", is_flag=True, default=False,
+              help="Say what would run, and run nothing.")
 @click.option("--wait/--no-wait", "wait", default=True,
-              help="Poll the new run to completion (default) or return "
-                   "immediately after triggering.")
+              help="Watch it to completion (default) or return right away.")
+@click.option("--timeout", "timeout_s", type=int, default=1800, show_default=True,
+              help="Selection: seconds to watch before handing back.")
+@click.option("--yes", "-y", is_flag=True, default=False,
+              help="Selection: skip the confirmation prompt.")
+@click.option("--json", "as_json", is_flag=True, default=False,
+              help="Selection: print the receipt as JSON.")
 @click.pass_context
 def replay_cmd(
     ctx: click.Context,
     run_positional: str | None,
     run_id: str | None,
     tenant: str | None,
+    probe_id: str | None,
+    drift_episode: str | None,
+    agent: str | None,
+    submission: str | None,
+    outcome: str | None,
+    flagged: bool,
+    since: str | None,
+    until: str | None,
+    include_triaged: bool,
     latest: bool,
     force: bool,
     fresh: bool,
+    dry_run: bool,
     wait: bool,
+    timeout_s: int,
+    yes: bool,
+    as_json: bool,
 ) -> None:
-    """Replay work that didn't work, in the cloud.
+    """Run it again — one item, or every item a selection picks.
 
     \b
-    Usage:
-      papayya replay <run_id>                 # replay the run
-      papayya replay --run <run_id>           # same, explicit flag
-      papayya replay <run_id> --tenant acme   # one partition slice only
-      papayya replay <run_id> --latest        # on the agent's current version
-      papayya replay <run_id> --force         # re-drive even a clean run
-      papayya replay <run_id> --fresh         # re-execute everything
+      papayya replay <item-id>                  # whatever state it is in
+      papayya replay <item-id> --latest         # on the agent's current version
+      papayya replay <item-id> --fresh          # re-execute every step
+      papayya replay --probe bf88-… --dry-run   # what would run
+      papayya replay --agent enrich --tenant acme --since 2026-10-18T00:00:00Z --latest
 
-    Hosted replay (Plan 37 Unit R): mints a NEW run linked to the original
-    via replayed_from and re-drives its captured item through the worker
-    pool. Only a terminal run (completed/failed/quarantined) replays; by
-    default only a run that didn't work is eligible (--force overrides).
+    One item is handled by its state. Paused by a fence, or quarantined: it
+    continues in place. Ended badly (degraded, failed): a NEW run re-drives
+    its captured input, reusing every completed step that still holds, so
+    fixing page 17 of a 40-page document costs one page, not forty.
 
-    Local single-item / --from-step replay ran off the SQLite ledger, which
-    is deactivated (Plan 37) — replay is a cloud operation now.
-
-    Since plan 58 U a replay REUSES the source run's still-good completed
-    steps rather than recomputing them, so fixing page 17 of a 40-page
-    document costs one page and not forty. Reuse is keyed on the item_id you
-    already pass, never on step order, and stops at anything that didn't work,
-    anything tainted by something that didn't work, and any version change.
+    A selection re-drives the whole set, quota reserved up front, all or
+    nothing, and then shows what changed. Same selection as `papayya triage`
+    and `papayya verify`, so what you looked at is what runs.
     """
-    # Resolve the run id (positional wins over --run).
     if run_positional is not None and run_id is not None and run_positional != run_id:
-        click.echo("Error: run id given twice (positional and --run). Pick one.", err=True)
+        click.echo("Error: item id given twice (positional and --run). Pick one.", err=True)
         sys.exit(1)
     target = run_positional if run_positional is not None else run_id
-    if not target:
-        click.echo('Error: run id required.\n  papayya replay <run_id>', err=True)
+    selection = _picked(
+        probe_id=probe_id, drift_episode=drift_episode, agent=agent,
+        submission=submission, outcome=outcome, flagged=flagged, since=since,
+        until=until, include_triaged=include_triaged,
+    )
+
+    if target and selection:
+        click.echo(
+            "Error: replay takes one item id OR a selection, not both "
+            f"(got {target} and --{' --'.join(k.replace('_id', '').replace('_', '-') for k in selection)}).",
+            err=True,
+        )
         sys.exit(1)
 
+    if not target:
+        if tenant:
+            selection["tenant"] = tenant
+        if not selection:
+            click.echo(
+                "Error: replay needs an item or a selection.\n"
+                "  papayya replay <item-id>\n"
+                "  papayya replay --agent enrich --since 2026-10-18T00:00:00Z",
+                err=True,
+            )
+            sys.exit(1)
+        if fresh or force:
+            click.echo(
+                "Error: --fresh and --force apply to one item. A selection "
+                "re-drives only what didn't work, reusing completed steps.",
+                err=True,
+            )
+            sys.exit(1)
+        if dry_run:
+            client = _make_papayya_client(ctx)
+            try:
+                cohort = client.items.replay(
+                    dry_run=True,
+                    probe=probe_id, drift_episode=drift_episode, agent=agent,
+                    submission=submission, tenant=tenant, outcome=outcome,
+                    flagged=flagged, since=since, until=until,
+                    include_triaged=include_triaged,
+                )
+            except (PapayyaAPIError, ValueError) as e:
+                click.echo(f"Error: {e}", err=True)
+                sys.exit(1)
+            finally:
+                client.close()
+            _print_set_preview("re-drive", cohort)
+            return
+        _invoke_quiet(
+            ctx, release_cmd,
+            probe_id=probe_id, drift_episode=drift_episode, agent=agent,
+            tenant=tenant, run_id=submission, outcome=outcome, flagged=flagged,
+            since=since, until=until, include_triaged=include_triaged,
+            latest=latest, wait=wait, timeout_s=timeout_s, yes=yes,
+            as_json=as_json,
+        )
+        return
+
+    # ONE ITEM — read its state, then pick the endpoint the server will accept.
+    client = _make_papayya_client(ctx)
+    try:
+        rec = client.items.get(target)
+    except PapayyaAPIError as e:
+        if getattr(e, "status", None) == 404:
+            click.echo(f"Error: no item {target}", err=True)
+        else:
+            click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    finally:
+        client.close()
+    rid = rec.get("id") or rec.get("run_id") or target
+    status = rec.get("status")
+
+    if status in ("paused", "quarantine"):
+        if latest or fresh:
+            click.echo(
+                f"Error: {rid} is {status}. replay continues it in place, on the "
+                "version and steps it already has, so --latest/--fresh don't "
+                "apply. Dismiss it, then replay the item.",
+                err=True,
+            )
+            sys.exit(1)
+        if dry_run:
+            click.echo(f"Would continue {rid} in place (it is {status}).")
+            return
+        if status == "paused":
+            _invoke_quiet(ctx, resume_cmd, run_id=rid)
+            return
+        client = _make_papayya_client(ctx)
+        try:
+            out = client.items.replay(rid)
+        except PapayyaAPIError as e:
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
+        finally:
+            client.close()
+        click.echo(f"Continued in place: {rid} (was quarantined)")
+        click.echo(f"  Status: {out.get('status', 'unknown')}")
+        return
+
+    if dry_run:
+        how = "re-executing every step" if fresh else "reusing completed steps"
+        on = "the agent's current version" if latest else "its original version"
+        click.echo(f"Would re-drive {rid} ({status}) as a new run, {how}, on {on}.")
+        return
+
+    target = rid
     scope = _env_scope(ctx.obj)
     resolved_key = _require_api_key(scope)
     config = APIConfig(api_key=resolved_key, base_url=scope.base_url)
@@ -1882,7 +2098,7 @@ def replay_cmd(
         api.close()
 
 
-@main.command("resume")
+@main.command("resume", hidden=True)
 @click.argument("run_id")
 @click.pass_context
 def resume_cmd(ctx: click.Context, run_id: str) -> None:
@@ -1896,6 +2112,7 @@ def resume_cmd(ctx: click.Context, run_id: str) -> None:
     the other's states. (Budgets never pause anything — plan 72 — so there is
     no budget to raise here.)
     """
+    _renamed(ctx, f"`papayya resume` is now `papayya replay {run_id}`")
     scope = _env_scope(ctx.obj)
     config = APIConfig(api_key=_require_api_key(scope), base_url=scope.base_url)
     api = APIClient(config)
@@ -1911,8 +2128,7 @@ def resume_cmd(ctx: click.Context, run_id: str) -> None:
                 click.echo(f"Error: {msg}", err=True)
                 if "only paused" in msg:
                     click.echo(
-                        f"  A run that ENDED badly is replayed, not resumed:\n"
-                        f"    papayya replay {run_id}",
+                        f"  `papayya replay {run_id}` handles every state.",
                         err=True,
                     )
                 sys.exit(1)
@@ -1946,6 +2162,78 @@ def resume_cmd(ctx: click.Context, run_id: str) -> None:
         api.close()
 
 
+@main.command("dismiss")
+@click.argument("item_id", required=False)
+@click.option("--tenant", default=None, help="Selection: one partition key.")
+@_selection_options
+@click.option("--reason", type=click.Choice(["wont-fix", "seen"]), default=None,
+              help="wont-fix (default): looked at it, chose not to fix it. "
+                   "seen: looked at it, nothing to decide.")
+@click.option("--dry-run", is_flag=True, default=False,
+              help="Say what would be dismissed, and dismiss nothing.")
+@click.option("--json", "as_json", is_flag=True, default=False)
+@click.pass_context
+def dismiss_cmd(
+    ctx: click.Context,
+    item_id: str | None,
+    tenant: str | None,
+    probe_id: str | None,
+    drift_episode: str | None,
+    agent: str | None,
+    submission: str | None,
+    outcome: str | None,
+    flagged: bool,
+    since: str | None,
+    until: str | None,
+    reason: str | None,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
+    """Take it off the list without running it — one item or a selection.
+
+    \b
+      papayya dismiss <item-id>                 # chose not to fix it
+      papayya dismiss <item-id> --reason seen   # seen it, nothing to decide
+      papayya dismiss --probe bf88-… --dry-run
+
+    A quarantined item is abandoned (status cancelled). A degraded or failed
+    item leaves the triage inbox and keeps its status; the reason goes in the
+    audit trail.
+    """
+    client = _make_papayya_client(ctx)
+    try:
+        out = client.items.dismiss(
+            item_id, reason=reason, dry_run=dry_run, tenant=tenant,
+            probe=probe_id, drift_episode=drift_episode, agent=agent,
+            submission=submission, outcome=outcome, flagged=flagged,
+            since=since, until=until,
+        )
+    except (PapayyaAPIError, ValueError) as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    finally:
+        client.close()
+
+    if as_json:
+        click.echo(json.dumps(out, indent=2))
+    elif out.get("dry_run") and "members" in out:
+        _print_set_preview("dismiss", out)
+    elif out.get("dry_run"):
+        what = "abandon" if out.get("action") == "discard" else "dismiss"
+        click.echo(f"Would {what} {out.get('item_id')} ({out.get('status')}).")
+    elif out.get("action") == "dismiss_set":
+        click.echo(f"Dismissed {len(out['dismissed'])} item(s).")
+        for f in out["failed"]:
+            click.echo(f"  not dismissed: {f['item_id']} — {f['error']}", err=True)
+    elif out.get("action") == "discard":
+        click.echo(f"Abandoned: {out.get('id') or out.get('run_id') or item_id} (was quarantined)")
+    else:
+        why = "seen" if out.get("action") == "acknowledge" else "won't fix"
+        click.echo(f"Dismissed: {out.get('id') or out.get('run_id') or item_id} ({why})")
+    if out.get("failed"):
+        sys.exit(1)
+
+
 def _api_message(exc: PapayyaAPIError) -> str:
     """The server's own sentence from an error, not the raw envelope.
 
@@ -1972,7 +2260,7 @@ def _api_message(exc: PapayyaAPIError) -> str:
 # of inference, then re-drive only that cohort.
 # ---------------------------------------------------------------------------
 
-@main.command("pull")
+@main.command("pull", hidden=True)
 @click.option("--like", "like_record", default=None,
               help="SEARCH BY EXAMPLE: paste one item id you know is bad and "
                    "see what selects everything like it, with the blast radius "
@@ -2040,6 +2328,11 @@ def pull_cmd(
       papayya pull --agent enrich --flagged
       papayya pull --probe bf88-... --flagged   # like this one AND flagged
     """
+    _renamed(
+        ctx,
+        "`papayya pull --like` is now `papayya triage --like`" if like_record
+        else "`papayya pull` is now `papayya verify --save <dir>` (fetch and check)",
+    )
     from papayya.cohort_diff import record_verdict
     from papayya.fixtures import fixture_from_record, write_fixtures
 
@@ -2214,7 +2507,7 @@ def _echo_probe_proposals(
                    "made).")
     for p in proposals:
         click.echo(f"  {p.get('count'):>7,}  {p.get('why')}")
-        click.echo(f"           papayya pull --probe {p.get('probe')}")
+        click.echo(f"           papayya verify --probe {p.get('probe')}   # then: papayya replay --probe …")
 
     # Refusals are printed, not swallowed. "Your baseline is still forming" and
     # "this record looks fine on that axis" are completely different answers,
@@ -2257,6 +2550,17 @@ def _echo_probe_proposals(
                    "this cohort was verified, by whom and against what. Never "
                    "changes the verdict or the exit code; --no-record makes "
                    "verify reach the network not at all.")
+@click.argument("item_id", required=False)
+@click.option("--tenant", default=None, help="Selection: one partition key.")
+@_selection_options
+@click.option("--include-triaged", is_flag=True, default=False,
+              help="Selection: include items someone already dealt with.")
+@click.option("--save", "save_dir", default=None,
+              help="Keep the fetched items on disk as fixtures, for CI or "
+                   "to check again later with --fixtures.")
+@click.option("--no-run", "no_run", is_flag=True, default=False,
+              help="With --save: fetch the items and stop, without running "
+                   "your function — to read them before writing the fix.")
 @click.pass_context
 def verify_cmd(
     ctx: click.Context,
@@ -2265,13 +2569,34 @@ def verify_cmd(
     strict: bool,
     as_json: bool,
     record: bool,
+    item_id: str | None,
+    tenant: str | None,
+    probe_id: str | None,
+    drift_episode: str | None,
+    agent: str | None,
+    submission: str | None,
+    outcome: str | None,
+    flagged: bool,
+    since: str | None,
+    until: str | None,
+    include_triaged: bool,
+    save_dir: str | None,
+    no_run: bool,
 ) -> None:
-    """Verify a fix against pulled fixtures, without re-driving production.
+    """Check a fix locally against the items that went wrong. Runs nothing in
+    production.
 
     \b
-      papayya pull   --agent enrich --tenant acme --since 2026-08-01T00:00:00Z
-      papayya verify --fixtures ./fixtures
-      papayya verify --fixtures ./fixtures --strict     # in CI
+      papayya verify --probe bf88-…                       # fetch and check
+      papayya verify --agent enrich --tenant acme --since 2026-10-18T00:00:00Z
+      papayya verify <item-id>                            # one item
+      papayya verify --agent enrich --save ./fixtures     # keep them for CI
+      papayya verify --probe bf88-… --save /tmp/fx --no-run   # fetch only, to read
+      papayya verify --fixtures ./fixtures --strict       # in CI
+
+    With an item or a selection, the items are fetched first (their recorded
+    inputs, outputs and verdicts), then checked. With neither, it checks
+    fixtures already on disk.
 
     Runs your function over each fixture's recorded input in this process and
     re-derives the verdict with the same inspectors production used, so
@@ -2308,6 +2633,49 @@ def verify_cmd(
     code — including when you have no credentials, which is a supported way to
     run this command.
     """
+    selection = _picked(
+        probe_id=probe_id, drift_episode=drift_episode, agent=agent,
+        submission=submission, tenant=tenant, outcome=outcome, flagged=flagged,
+        since=since, until=until, include_triaged=include_triaged,
+    )
+    if no_run and not save_dir:
+        click.echo("Error: --no-run fetches without checking, so it needs "
+                   "--save <dir> to put the items somewhere.", err=True)
+        sys.exit(1)
+    if item_id or selection:
+        from click.core import ParameterSource
+
+        if ctx.get_parameter_source("fixtures_path") != ParameterSource.DEFAULT:
+            click.echo("Error: --fixtures verifies items already on disk; an item "
+                       "or a selection fetches them. Pick one.", err=True)
+            sys.exit(1)
+        if item_id and selection:
+            click.echo("Error: verify takes one item id OR a selection, not both.",
+                       err=True)
+            sys.exit(1)
+        if save_dir:
+            fixtures_path = save_dir
+        else:
+            import atexit
+            import shutil
+            import tempfile
+
+            fixtures_path = tempfile.mkdtemp(prefix="papayya-verify-")
+            atexit.register(shutil.rmtree, fixtures_path, True)
+        _invoke_quiet(
+            ctx, pull_cmd,
+            probe_id=probe_id, drift_episode=drift_episode, agent=agent,
+            tenant=tenant, run_id=item_id or submission, outcome=outcome,
+            flagged=flagged,
+            since=since, until=until, include_triaged=include_triaged,
+            out_dir=fixtures_path,
+        )
+        if no_run:
+            return
+    elif save_dir:
+        click.echo("Error: --save needs an item or a selection to fetch.", err=True)
+        sys.exit(1)
+
     from papayya.verify import (
         FIXED, NEWLY_BROKEN, STILL_NOT_OK, STILL_OK,
         VerifyError, verify as run_verify,
@@ -2423,7 +2791,7 @@ def verify_cmd(
         moved = (f" {summary.moved} of {summary.flagged} flagged item(s) "
                  f"produced a different answer." if summary.flagged else "")
         click.echo(
-            f"\nVerified.{moved} Re-drive the cohort with `papayya release`."
+            f"\nVerified.{moved} Run them again with `papayya replay` and the same selection."
         )
     if record:
         _record_verification(ctx, summary)
@@ -2529,7 +2897,7 @@ def _record_verification(ctx: click.Context, summary: Any) -> None:
 # the column that earns the diff: how many records the fix NEWLY BROKE.
 # ---------------------------------------------------------------------------
 
-@main.command("release")
+@main.command("release", hidden=True)
 @click.option("--probe", "probe_id", default=None,
               help="Re-drive the cohort a derived predicate selects "
                    "(from `papayya pull --like`). Excludes records that are "
@@ -2609,6 +2977,7 @@ def release_cmd(
     how far the quota went — a half-released cohort mid-incident is worse
     than none.
     """
+    _renamed(ctx, "`papayya release <selection>` is now `papayya replay <selection>`")
     from papayya.cohort_diff import (
         NEWLY_BROKEN, PENDING, RECOVERED, STILL_NOT_OK, STILL_OK,
         diff_from_release, merge_runs, pending_run_ids,
@@ -2726,7 +3095,7 @@ def release_cmd(
                         f"re-driving.\n"
                         f"  The answer lands whether or not this command is "
                         f"watching. Re-read it with the same predicate:\n"
-                        f"    papayya release --no-wait   # the manifest\n"
+                        f"    papayya replay <same selection> --no-wait   # the manifest\n"
                         f"  or raise --timeout (currently "
                         f"{timeout_s}s).",
                         err=True,
@@ -4130,7 +4499,7 @@ def _run_cloud(
             # in the same session. A paused run is resumed; a terminal one is
             # replayed; the two verbs are not interchangeable and the message
             # has to know which state it is looking at.
-            click.echo(f"  papayya resume {run_id}   # clear the fence and re-drive")
+            click.echo(f"  papayya replay {run_id}   # continues it in place")
 
     except PapayyaAPIError as e:
         click.echo(f"Error: {e}", err=True)
@@ -5147,18 +5516,14 @@ main.add_command(batch)
 # deactivated local surfaces — dropped from the help tiers.
 main.sections = [
     ("Getting started", ["deploy", "replay", "login", "skill"]),
-    # `pull` and `verify` sit beside `triage` and `replay` deliberately: they
-    # are the recovery loop's verbs (Plan 41 R4 / ADR 0009 D7b), and an
-    # operator looking for "what do I do about these failures" should meet
-    # them in the same section they found the failures in.
-    # `resume` sits beside `replay` for the same reason `pull` sits beside
-    # `triage`: they are the two halves of one question. A run that ENDED badly
-    # is replayed; a run something DECIDED to stop is resumed; the server
-    # refuses each on the other's states, and finding only one of them in the
-    # help is how an operator meets a 409 instead of a verb.
+    # The recovery verbs (plan 76) sit together: `triage` finds what needs a
+    # person, `verify` checks a fix, `dismiss` clears it; `replay` leads the
+    # first section. The pre-76 verbs (`pull`, `release`, `resume`, `triage
+    # retry/dismiss/acknowledge`) still work but are hidden, so help shows
+    # four verbs, not nine.
     ("Run agents & inspect results",
      ["run", "runs", "items", "status", "logs", "agents", "schedules",
-      "triggers", "triage", "pull", "verify", "release", "resume"]),
+      "triggers", "triage", "verify", "dismiss"]),
     ("Account & platform ops",
      ["signup", "logout", "envs", "secrets", "projects",
       "deployments", "api-keys", "usage", "rate-card"]),

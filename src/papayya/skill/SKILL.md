@@ -1,6 +1,6 @@
 ---
 name: papayya
-description: Put a Python AI pipeline on Papayya and operate it — wrap functions with @agent and run.step, deploy to the user's Papayya install, submit items, and find and re-drive the items that failed or came back wrong (papayya pull / verify / release / replay / resume). Use when the user mentions Papayya, the `papayya` CLI, `@agent`, `run.step`, or asks to make a batch or long-running LLM job recoverable per item, see which items worked, or re-run only the ones that didn't.
+description: Put a Python AI pipeline on Papayya and operate it — wrap functions with @agent and run.step, deploy to the user's Papayya install, submit items, and find and re-drive the items that failed or came back wrong (papayya triage / verify / replay / dismiss). Use when the user mentions Papayya, the `papayya` CLI, `@agent`, `run.step`, or asks to make a batch or long-running LLM job recoverable per item, see which items worked, or re-run only the ones that didn't.
 license: MIT
 metadata:
   papayya-version: "{{PAPAYYA_VERSION}}"
@@ -68,12 +68,12 @@ verdict and recovery; a **step** is one checkpointed call inside an item; a
   and never into the bundle. The user supplies the value; do not read it out
   of their shell environment on your own.
 - **Anything that spends or re-drives production needs the user's go-ahead**:
-  `papayya release`, `papayya replay`, `papayya resume`, and `runs submit` on a
-  real pile. Show them what will be re-driven first (`pull --dry-run`,
-  `release` prints a count and asks). Pass `release -y` only once the user
-  has approved that specific re-drive.
+  `papayya replay` and `runs submit` on a real pile. Show them what will be
+  re-driven first (`replay --dry-run`; a selection replay prints a count and
+  asks). Pass `replay -y` only once the user has approved that specific
+  re-drive.
 - **Keep customer data out of the bundle.** `papayya deploy` uploads the whole
-  project directory; pull fixtures to a directory outside it.
+  project directory; save fetched items (`verify --save`) to a directory outside it.
 - **`papayya verify` runs the user's function locally, once per fixture, with
   every side effect it has** — the database write, the email, the provider
   call. Say so before running it over a large cohort.

@@ -8,6 +8,8 @@ not a whole one, and the record the fix BROKE is never folded into a pass.
 
 from __future__ import annotations
 
+import re
+
 import json
 
 import pytest
@@ -403,10 +405,13 @@ def test_cli_json_mode_carries_the_whole_diff(patched_api):
     assert COST_NOTE in payload["cost_note"]
 
 
-def test_release_is_registered_in_the_help_tiers():
+def test_release_is_hidden_and_replay_takes_its_place_in_help():
+    """Plan 76: re-driving a set is `papayya replay <selection>`. `release`
+    still works but is hidden, so help lists four recovery verbs, not nine."""
     result = CliRunner().invoke(cli_module.main, ["--help"])
     assert "Other commands:" not in result.output
-    assert "release" in result.output
+    assert re.search(r"^  replay\b", result.output, flags=re.M)
+    assert not re.search(r"^  release\b", result.output, flags=re.M)
 
 
 def test_a_pending_record_shows_no_after_verdict_at_all():

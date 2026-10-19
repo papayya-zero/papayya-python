@@ -71,7 +71,7 @@ What a step buys:
   succeeded is read back instead of re-run. A failure at page 17 of 40 re-runs
   24 pages, not 40.
 - **An address.** `item_id=f"{doc_id}#page-{n}"` makes "page 73 of DOC-1005"
-  something `papayya items get`, `pull` and the dashboard can name. Use the
+  something `papayya items get`, `verify` and the dashboard can name. Use the
   user's real ids with a `#part` suffix for sub-parts.
 - **Retries.** A raising step is retried: 5 attempts, backing off 1/2/4/8s —
   including a bug in the user's own code (a `KeyError`, an `AttributeError`),

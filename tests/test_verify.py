@@ -720,7 +720,7 @@ def test_cli_verifies_a_flagged_cohort_the_fix_actually_moved(tmp_path, monkeypa
     assert result.exit_code == 0, result.output
     assert "output CHANGED" in result.output
     assert "1 of 1 flagged item(s) produced a different answer" in result.output
-    assert "papayya release" in result.output
+    assert "papayya replay" in result.output
 
 
 def test_the_broken_code_and_the_fix_do_not_produce_the_same_output(

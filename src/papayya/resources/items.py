@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid as _uuid
+import warnings
 from typing import Any, Iterator, TYPE_CHECKING
 
 import httpx
@@ -322,8 +323,8 @@ class Items:
         """Move a durable run into the non-terminal quarantine lane.
 
         Reason is required; the server rejects an empty string. The run
-        keeps its in-flight state — call ``release(run_id)`` to resume or
-        ``discard(run_id)`` to abandon. 409 if the run isn't running.
+        keeps its in-flight state — ``replay(run_id)`` continues it,
+        ``dismiss(run_id)`` abandons it. 409 if the run isn't running.
         """
         return self._api._request(
             "POST",
@@ -331,75 +332,223 @@ class Items:
             json={"reason": reason},
         )
 
-    def release(self, run_id: str) -> dict[str, Any]:
-        """Exit quarantine by resuming the run in-place. Returns the
-        updated run with ``quarantine_disposition='released'``. 409 if
-        the run is not currently in quarantine."""
-        return self._api._request("POST", f"/v1/durable/runs/{run_id}/release")
-
-    def discard(self, run_id: str) -> dict[str, Any]:
-        """Exit quarantine by abandoning the run. Returns the updated
-        run with ``quarantine_disposition='discarded'`` and status
-        ``cancelled``. 409 if the run is not currently in quarantine."""
-        return self._api._request("POST", f"/v1/durable/runs/{run_id}/discard")
-
-    # DLQ lane (Plan 41 R1) — the triage feed's other half: degraded/failed
-    # runs that were never quarantined. These drain a row without changing
-    # its status, because a terminal run's outcome is a historical fact and
-    # the disposition is operator state. The third action the feed
-    # advertises, "retry", is ``replay()`` — it writes
-    # ``dlq_disposition='replayed'`` on the source run for you.
+    # ---- Recovery: two verbs (plan 76) -------------------------------------
+    #
+    # Nine verbs used to reach four intents, and which one worked depended on
+    # a state the caller never saw: a fence-paused item needed `resume`, a
+    # quarantined one the server's `/release`, a degraded or failed one
+    # `replay` — and the server refuses each verb on the others' states.
+    # `replay` and `dismiss` now read the state and pick the endpoint, the way
+    # `papayya triage retry` always did. Both take ONE id or a SELECTION (the
+    # same cohort predicate the CLI and dashboard use), never both.
+    #
+    # The dispatch lives here until the server grows one state-dispatching
+    # endpoint (plan 76 V1); when it does, these become a single call and
+    # nothing a caller writes changes.
 
     def replay(
         self,
-        run_id: str,
+        item_id: str | None = None,
         *,
-        tenant: str | None = None,
         latest: bool = False,
         force: bool = False,
+        fresh: bool = False,
+        dry_run: bool = False,
+        tenant: str | None = None,
+        probe: str | None = None,
+        drift_episode: str | None = None,
+        agent: str | None = None,
+        submission: str | None = None,
+        outcome: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        flagged: bool = False,
+        include_triaged: bool = False,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
-        """Re-drive a run's captured item as a NEW run, linked back via
-        ``replayed_from``, and mark the source ``dlq_disposition='replayed'``
-        so it drains from the triage feed.
+        """Run it again — one item, or every item a selection picks.
 
-        The lane-aware counterpart to ``release`` — this is what "retry"
-        means for a terminal degraded/failed row. Delegates to the same
-        endpoint as the top-level ``papayya replay`` command.
+        One item (by our id or your own key), dispatched by its state:
+
+        * **paused** by a fence → the pause is cleared and it continues in
+          place (was ``resume``).
+        * **quarantined** → it continues in place (was ``release``).
+        * **ended badly** (degraded, failed) → a NEW run re-drives its
+          captured input, reusing every completed step that still holds
+          (plan 58). ``latest`` runs it on the agent's current version,
+          ``fresh`` re-executes every step, ``force`` re-drives a clean one.
+
+        A selection (``agent``, ``tenant``, ``since``…, or ``probe`` /
+        ``drift_episode``) re-drives the whole set, quota reserved up front,
+        all or nothing (was ``release`` on the CLI).
+
+        ``dry_run`` returns what WOULD happen and touches nothing: for one
+        item ``{"dry_run", "item_id", "status", "action"}``; for a selection
+        the cohort itself (``members``, ``total``, ``truncated``).
+
+        Every result carries ``action``: ``resume``, ``release``, ``replay``
+        or ``replay_set`` — the endpoint that actually ran.
+
+        ``submission`` selects everything one ``runs.create`` / ``runs
+        submit`` created. ``run_id=`` is the pre-76 spelling of ``item_id``
+        (ONE item) and still works.
+        ``tenant`` with one item narrows the re-drive to that partition slice;
+        with no item it is a selection term.
         """
-        return self._api.replay_run(
-            run_id, tenant=tenant, latest=latest, force=force
+        item_id = _one_id(item_id, run_id)
+        selection = _selection(
+            tenant=None if item_id else tenant, probe=probe,
+            drift_episode=drift_episode, agent=agent, run_id=submission,
+            outcome=outcome, since=since, until=until, flagged=flagged,
+            include_triaged=include_triaged,
         )
+        if item_id and selection:
+            raise ValueError(
+                "replay takes one item id OR a selection, not both — "
+                f"got {item_id!r} and {sorted(selection)}"
+            )
+        if not item_id:
+            if not selection:
+                raise ValueError("replay needs an item id or a selection")
+            if fresh or force:
+                raise ValueError(
+                    "fresh= and force= apply to one item; a selection re-drives "
+                    "only items that didn't work, reusing completed steps"
+                )
+            if dry_run:
+                return {"dry_run": True, **self._api.get_cohort(**selection)}
+            out = self._api.release_cohort(**selection, latest=latest)
+            return _with_action(out, "replay_set")
 
-    def dismiss(self, run_id: str) -> dict[str, Any]:
-        """Drain a degraded/failed run out of the triage feed without
-        re-driving it. Returns the updated run with
-        ``dlq_disposition='skipped'``. 409 if the run isn't an un-triaged
-        degraded/failed run, 404 if it doesn't exist."""
-        return self._api._request("POST", f"/v1/durable/runs/{run_id}/dismiss")
+        rec = self.get(item_id)
+        rid = _record_id(rec, item_id)
+        status = rec.get("status")
+        action = {"paused": "resume", "quarantine": "release"}.get(status, "replay")
+        if action != "replay" and (latest or fresh):
+            raise ValueError(
+                f"{item_id} is {status}: replay continues it in place, on the "
+                "version and steps it already has, so latest=/fresh= don't "
+                "apply. Dismiss it and replay the item if you need either."
+            )
+        if dry_run:
+            return {"dry_run": True, "item_id": rid, "status": status, "action": action}
+        if action == "replay":
+            out = self._api.replay_run(
+                rid, tenant=tenant, latest=latest, force=force, fresh=fresh)
+        else:
+            out = self._api._request("POST", f"/v1/durable/runs/{rid}/{action}")
+        return _with_action(out, action)
+
+    def dismiss(
+        self,
+        item_id: str | None = None,
+        *,
+        reason: str | None = None,
+        dry_run: bool = False,
+        tenant: str | None = None,
+        probe: str | None = None,
+        drift_episode: str | None = None,
+        agent: str | None = None,
+        submission: str | None = None,
+        outcome: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        flagged: bool = False,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Take it off the list without running it — one item or a selection.
+
+        ``reason`` is ``"wont-fix"`` (the default: looked at it, chose not to
+        fix it) or ``"seen"`` (looked at it, nothing to decide). The audit
+        trail keeps the difference; there is no second verb for it.
+
+        A **quarantined** item is abandoned (status ``cancelled``; was
+        ``discard``) — ``reason="seen"`` is refused there, because abandoning
+        is a decision. A degraded or failed item leaves the triage feed with
+        its status untouched (was ``dismiss`` / ``acknowledge``).
+
+        A selection dismisses every member, one call each, and refuses a set
+        larger than one page rather than dismiss part of it. The result is
+        ``{"action": "dismiss_set", "dismissed": [...], "failed": [...]}``.
+        """
+        if reason not in (None, "wont-fix", "seen"):
+            raise ValueError(f"reason must be 'wont-fix' or 'seen', got {reason!r}")
+        item_id = _one_id(item_id, run_id)
+        selection = _selection(
+            tenant=tenant, probe=probe, drift_episode=drift_episode,
+            agent=agent, run_id=submission, outcome=outcome, since=since,
+            until=until, flagged=flagged,
+        )
+        if item_id and selection:
+            raise ValueError(
+                "dismiss takes one item id OR a selection, not both — "
+                f"got {item_id!r} and {sorted(selection)}"
+            )
+        if not item_id:
+            if not selection:
+                raise ValueError("dismiss needs an item id or a selection")
+            cohort = self._api.get_cohort(**selection, limit=_DISMISS_PAGE)
+            if cohort.get("truncated"):
+                raise ValueError(
+                    f"the selection holds {cohort.get('total')} items, more than "
+                    f"{_DISMISS_PAGE} dismissed in one call; narrow it "
+                    "(since=/until=, tenant=) rather than dismiss part of it"
+                )
+            if dry_run:
+                return {"dry_run": True, **cohort}
+            done: list[str] = []
+            failed: list[dict[str, Any]] = []
+            for member in cohort.get("members") or []:
+                mid = _record_id(member, "")
+                try:
+                    self._dismiss_one(mid, member.get("status"), reason)
+                    done.append(mid)
+                except (PapayyaAPIError, ValueError) as e:
+                    failed.append({"item_id": mid, "error": str(e)})
+            return {"action": "dismiss_set", "dismissed": done, "failed": failed}
+
+        rec = self.get(item_id)
+        rid = _record_id(rec, item_id)
+        if dry_run:
+            return {
+                "dry_run": True, "item_id": rid, "status": rec.get("status"),
+                "action": _dismiss_action(rec.get("status"), reason),
+            }
+        return self._dismiss_one(rid, rec.get("status"), reason)
+
+    def _dismiss_one(self, rid: str, status: str | None, reason: str | None) -> dict[str, Any]:
+        action = _dismiss_action(status, reason)
+        out = self._api._request("POST", f"/v1/durable/runs/{rid}/{action}")
+        return _with_action(out, action)
+
+    # ---- Pre-76 verbs: still work, say what replaced them ------------------
+
+    def release(self, run_id: str) -> dict[str, Any]:
+        """Deprecated (plan 76): ``replay(item_id)`` continues a quarantined
+        item in place. Exit quarantine by resuming the run in-place. 409 if
+        the run is not currently in quarantine."""
+        _deprecated("items.release(id)", "items.replay(id)")
+        return self._api._request("POST", f"/v1/durable/runs/{run_id}/release")
+
+    def discard(self, run_id: str) -> dict[str, Any]:
+        """Deprecated (plan 76): ``dismiss(item_id)`` abandons a quarantined
+        item. Returns the run with status ``cancelled``. 409 if the run is
+        not currently in quarantine."""
+        _deprecated("items.discard(id)", "items.dismiss(id)")
+        return self._api._request("POST", f"/v1/durable/runs/{run_id}/discard")
 
     def acknowledge(self, run_id: str) -> dict[str, Any]:
-        """Drain a degraded/failed run out of the triage feed, recording
-        that it was seen rather than declined. Returns the updated run with
-        ``dlq_disposition='acknowledged'``. Same preconditions as
-        ``dismiss``; the difference is operator intent, preserved so a later
-        audit can tell "I looked at this" from "I chose not to fix it"."""
+        """Deprecated (plan 76): ``dismiss(item_id, reason="seen")``. Drains
+        a degraded/failed run from the triage feed, recorded as seen."""
+        _deprecated("items.acknowledge(id)", 'items.dismiss(id, reason="seen")')
         return self._api._request("POST", f"/v1/durable/runs/{run_id}/acknowledge")
 
-    # Auto-pause (Plan 33) — the system-initiated counterpart to the
-    # operator-initiated quarantine lane above. A run a degradation/budget
-    # fence paused is resumed here; replay skips already-saved steps.
-
     def resume(self, run_id: str) -> dict[str, Any]:
-        """Clear the pause on a run auto-paused by a fence (Plan 33).
-
-        Transitions paused→running. 409 if the run is not paused.
-
-        **This does not re-drive the run.** A paused run completes its
-        lease with ``error_category="paused"``, so its item is no longer
-        queued; clearing the status does not put it back. The run then
-        reads as ``running`` with nothing working on it, which is worse
-        than it reads. Use :meth:`replay` to actually re-drive the
-        captured item. Plan 41 R6 makes this verb re-enqueue."""
+        """Deprecated (plan 76): ``replay(item_id)`` continues a paused item.
+        Clears the pause on a run a fence paused (paused→running) and, since
+        plan 41 R6, re-enqueues what the fence objected to. 409 if the run
+        is not paused."""
+        _deprecated("items.resume(id)", "items.replay(id)")
         return self._api._request("POST", f"/v1/durable/runs/{run_id}/resume")
 
     def clusters(self, partition_key: str | None = None) -> dict[str, Any]:
@@ -456,6 +605,52 @@ class Items:
         if limit is not None:
             params["limit"] = str(limit)
         return self._api._request("GET", "/v1/durable/cohorts", params=params)
+
+
+# ---- plan 76 helpers --------------------------------------------------------
+
+# A selection dismiss walks the set one call at a time, so it is capped at one
+# server page and refuses a bigger set instead of dismissing a slice of it.
+_DISMISS_PAGE = 500
+
+
+def _one_id(item_id: str | None, run_id: str | None) -> str | None:
+    if item_id and run_id and item_id != run_id:
+        raise ValueError(f"item id given twice: {item_id!r} and run_id={run_id!r}")
+    return item_id or run_id
+
+
+def _selection(**terms: Any) -> dict[str, Any]:
+    """The cohort terms actually set. ``False`` flags are not a selection."""
+    return {k: v for k, v in terms.items() if v not in (None, False)}
+
+
+def _record_id(rec: dict[str, Any], fallback: str) -> str:
+    return rec.get("id") or rec.get("run_id") or fallback
+
+
+def _with_action(out: Any, action: str) -> Any:
+    return {**out, "action": action} if isinstance(out, dict) else out
+
+
+def _dismiss_action(status: str | None, reason: str | None) -> str:
+    if status == "quarantine":
+        if reason == "seen":
+            raise ValueError(
+                "a quarantined item is abandoned when dismissed, which is a "
+                "decision — use reason='wont-fix' (the default), not 'seen'"
+            )
+        return "discard"
+    return "acknowledge" if reason == "seen" else "dismiss"
+
+
+def _deprecated(old: str, new: str) -> None:
+    warnings.warn(
+        f"{old} is deprecated (plan 76); use {new}. It will be removed in the "
+        "next minor release.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def _parse_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
