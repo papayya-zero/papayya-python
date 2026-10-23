@@ -156,6 +156,11 @@ def has_label(result):
 ])
 ```
 
+Checks run on **step results only** (`run.step`, `run.llm_step`,
+`@papayya.llm`, `@papayya.step`), never on the agent's return value. An agent
+with `checks=` and no steps grades nothing. For a verdict on the return value,
+use (b) in the body.
+
 A check or judge that raises or times out counts as a pass — an observer never
 fails an item. `llm_judge` spends the user's tokens, sampled; say so.
 

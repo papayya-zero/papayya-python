@@ -1,144 +1,154 @@
 # Papayya
 
-**Run your AI agents on hundreds of items without losing money on failures you can't see.**
+**A task queue for AI work that knows the difference between "ran" and "worked".**
 
-For periodic and batch LLM jobs — KB ingestion, nightly evals, lead enrichment, document extraction, conversation post-processing, codemod runs. The pipelines that need to actually finish, even when 3% of items quietly fail.
-
-Without Papayya: *container exited 1.*
-With Papayya: *agent spent $4.20 thrashing on step 7 because the tool returned malformed JSON — and 3% of items in this run hit the same pattern.*
-
-## Install
+A queue retries the jobs that crash and marks everything else succeeded. With
+AI, the expensive failures don't crash: the model returns `{}`, the wrong
+field, or a confident wrong answer, and the worker acks it. Papayya runs your
+function once per item, like any queue. It also records whether each item
+**worked**, by your definition. When some come back wrong, you fix the code
+and re-drive only those items.
 
 ```bash
 pip install papayya
 ```
 
-## Connect
+Papayya runs in your own infrastructure: the server, the workers and the
+database live in your cloud. Point the CLI at your install with `papayya login`
+(browser approval) or `PAPAYYA_BASE_URL` + `PAPAYYA_API_KEY`. Don't have an
+install yet? [Book a setup call](https://www.getpapayya.com/demo).
 
-Sign up and mint an API key in the dashboard at **[app.getpapayya.com](https://app.getpapayya.com)** (Project → API keys), then hand it to the CLI:
+## 1. Write the job
 
-```bash
-export PAPAYYA_API_KEY=pk_...                    # from the dashboard
-# or: papayya login                              # paste the key when prompted
-```
+The job is a plain function. Its argument is the item and its return value is
+the output. A raise means it failed, exactly like Celery or RQ.
 
-## Deploy
-
-```bash
-papayya init                                     # writes papayya.yaml
-papayya deploy                                   # run your @agent in the cloud
-```
-
-You author an `@agent`-decorated `agent.py` (below); `papayya deploy` discovers it and the cloud runtime runs it once per item — recording what each item did, what it cost, and whether it actually **worked**: a refusal, an empty result, or a degenerate stop-reason flips the item to `degraded`, even on a clean 200. That ran-vs-worked verdict, per item, per tenant, is the wedge.
-
-## The vocabulary (30 seconds)
-
-An **agent** is loaded once by the worker pool; each **run** processes **items**; every item shows what it did and what it cost, and you can **replay** the ones that didn't work. A **step** is one node in an item's trace; a **trigger** invokes an agent from an HTTP call. The SDK, the CLI, and the cloud dashboard all speak this vocabulary the same way.
-
-## Your first agent
-
-`@papayya.durable` marks the function that owns one item; `@papayya.llm` marks the model calls inside it so they're recorded and inspected. Nothing threads a `run` through your signature — your function stays ordinary Python.
+The one new idea is this: when the function returns but the answer is wrong,
+**say so**.
 
 ```python
+# agent.py
 import papayya
+from papayya import agent
 
-@papayya.llm
-def extract_fields(name, snippet):
-    ...                     # your LLM call — recorded and inspected
+@agent(name="invoices", model="gpt-4o-mini")
+def invoices(run, doc: dict) -> dict:
+    fields = extract_fields(doc["text"])          # your code, unchanged
 
-@papayya.durable
-def enrich(company):
-    snippet = fetch_company_snippet(company.domain)
-    fields  = extract_fields(company.name, snippet)
-    return {**company.dict(), **fields}
+    if fields.get("total") is None:
+        papayya.mark_degraded("no total found")   # ran, but didn't work
+    return fields
 ```
 
-`enrich` is plain Python — call it directly for a one-off local run. `papayya deploy` discovers it and the cloud runtime runs the same function once per item across your dataset, each in its own durable isolate, tagged by item and tenant so the dashboard groups by both. The `@papayya.llm` call inside the body is journaled *and* inspected — Papayya records not just that it ran, but whether it **worked** (a refusal, an empty result, or a degenerate stop-reason flips the item to `degraded`, even on a 200).
+- `name=` is required. `model=` is a display label; `papayya run` refuses an
+  agent without one.
+- `run` must be the first parameter, even if unused.
+- Raise `papayya.NonRetriable("reason")` for a failure that retrying can't fix.
+  Other raises are retried.
 
-## Quick start with your own LLM
+Papayya decides nothing about correctness on its own. It records your verdict
+and acts on it. Out of the box it also flags the cases nobody wants: a
+refusal, an empty completion, an answer cut off at the token limit.
 
-### Define an agent
-
-```python
-from papayya import agent, tool
-
-@tool
-def search_web(query: str) -> str:
-    """Search the web for information."""
-    # Your implementation here
-    return "..."
-
-@agent(name="research-bot", model="gpt-4o-mini", budget_usd=1.0)
-def research_bot(input_data):
-    from openai import OpenAI
-    client = OpenAI()
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": input_data}],
-    )
-    return response.choices[0].message.content
-```
-
-`budget_usd` on the `@agent` decorator is metadata the cloud runtime uses to cap per-run spend. It is **not** enforced when you call the function directly on your laptop.
-
-### Finer control: explicit steps (the escape hatch)
-
-`@papayya.durable` covers the common case. When you need to draw the checkpoint seams yourself — non-deterministic side-effecting code that isn't an LLM/tool call, or a workflow you'd rather orchestrate by hand — drop to explicit steps. Each element gets its own item record; if it crashes, replay feeds cached results back instead of re-executing completed steps.
-
-```python
-from papayya.durable import papayya
-
-for company in companies:
-    item = papayya().item("enrich-company", item_id=company.id)
-
-    fetch    = item.step("fetch",    fetch_company_snippet)
-    extract  = item.llm_step("extract", extract_fields)
-
-    snippet = fetch(company.domain)        # cached on replay
-    fields  = extract(company.name, snippet)  # cached on replay
-
-    item.complete({**company.dict(), **fields})
-```
-
-`item.llm_step(...)` records the step as an LLM call so the dashboard renders tokens, model, and cost beside it — and runs the ran-vs-worked inspectors on the result — without wrapping any provider SDK.
-
-With `PAPAYYA_API_KEY` set, checkpoints round-trip through the cloud control plane and surface in the dashboard. Called directly without a key, the `Item` handle is durability-only scratch — for pytest and local iteration — and does not report to a dashboard.
-
-### Budget enforcement (cloud only)
-
-Budget caps and cost tracking are enforced by the runtime shim when your agent runs in a Papayya container. Set a cap on the `@agent` decorator (shown above) or pass `budget_cents` when triggering a run via the API. There is no local budget API — the local `Item` handle is durability-only.
-
-### Deploy
+## 2. Deploy and run it
 
 ```bash
-papayya login
-papayya deploy
+papayya secrets set OPENAI_API_KEY sk-...    # injected at run time, never bundled
+papayya deploy                               # exits 0 once your workers imported agent.py
+papayya run invoices '{"id": "INV-1", "text": "..."}' --item-id INV-1
 ```
 
-## What you get
+For many items, write one JSON object per line and submit the file:
 
-- **Per-item visibility.** Tag each item with `item_id=…`; the dashboard groups by item so you can answer *"why didn't X happen?"* without grep.
-- **Failure clustering.** When 47 of 1,000 items fail, see them grouped into 3 patterns — not 47 separate stack traces.
-- **Per-item cost outliers.** Find the one bad input that ate $4 in retries before your bill does.
-- **Replay from any step.** Re-run a single item against a new prompt — or `papayya replay --run <id>` to re-drive just the run's not-ok slice — without re-running everything that already worked.
-- **Budget enforcement.** Pause-on-cap, not just alert-on-cap. Cloud runtime only.
-- **Bring your own framework.** OpenAI, Anthropic, Bedrock, raw HTTP — Papayya never touches your LLM client.
+```jsonl
+{"input": {"id": "INV-1", "text": "..."}, "item_id": "INV-1"}
+{"input": {"id": "INV-2", "text": "..."}, "item_id": "INV-2"}
+```
 
-## Key concepts
+```bash
+papayya agents list                                   # copy the agent's id
+papayya runs submit --agent <agent-id> --file items.jsonl
+```
 
-- **BYOF (Bring Your Own Function)** — Papayya doesn't wrap your LLM calls. You use any SDK directly inside your agent function.
-- **`@agent` decorator** — Registers your function for deployment. The function stays callable locally.
-- **`@tool` decorator** — Defines tools your agent can call, with automatic JSON Schema generation from type hints.
-- **Durable items** — Checkpoint-and-replay execution. Steps are cached so a replayed item skips completed work.
-- **Budgets** — Cloud-only. The runtime shim reserves cost before each LLM call and pauses the run when the cap is hit.
+Give every item your own id (`item_id`): an invoice number, an order id,
+`DOC-7#page-3`. Every recovery command uses it.
+
+## 3. Find what didn't work, fix it, re-drive only that
+
+Four commands. Each takes one item id or a selection (`--agent`, `--tenant`,
+`--outcome`, `--since`, `--until`, `--submission`).
+
+| Command | Queue equivalent | What it does |
+|---|---|---|
+| `papayya triage` | dead-letter queue | items that failed **or came back wrong**; `--like <id>` finds everything like one item |
+| `papayya verify` | — | runs your fixed code locally against the real inputs that went wrong |
+| `papayya replay` | retry | re-drives the selection on your new code |
+| `papayya dismiss` | purge | takes items off the list without running them |
+
+```bash
+papayya triage                                                # what needs attention
+papayya verify --agent invoices --outcome not_ok \
+    --save /tmp/fixtures --no-run                             # fetch the bad inputs, run nothing
+# ...fix agent.py...
+papayya verify --fixtures /tmp/fixtures --agent-module agent  # FIXED / STILL NOT OK / NEWLY BROKEN
+papayya deploy
+papayya replay --agent invoices --outcome not_ok --latest     # only the bad ones, on the new code
+```
+
+`verify` runs your function on your machine, side effects included. Keep
+fixtures outside the project directory, because `deploy` bundles everything in it.
+
+## When you need more
+
+All optional. Nothing here is the price of entry.
+
+- **Checks on a step.** Wrap a call as a step, and every result it returns
+  goes through your checks:
+
+  ```python
+  from papayya import CheckVerdict
+
+  def has_total(result):
+      if isinstance(result, dict) and result.get("total") is None:
+          return CheckVerdict("degraded", "no total")
+      return None                                   # None = pass
+
+  @agent(name="invoices", model="gpt-4o-mini", checks=[has_total])
+  def invoices(run, doc: dict) -> dict:
+      return run.step("extract", extract_fields, item_id=doc["id"])(doc["text"])
+  ```
+
+  `papayya.llm_judge(...)` scaffolds an LLM-graded check on your own model
+  and key, run on a sample. A check that raises or times out counts as a pass.
+- **Steps.** `run.step("label", fn, item_id=...)(args)` checkpoints a call. A
+  re-drive on the same code reuses the steps that already succeeded, so a
+  document that failed at page 17 of 40 re-runs 24 pages.
+- **Model calls.** `@papayya.llm` on the function that calls your provider
+  records model, tokens, cost and stop reason. Papayya never wraps, proxies or
+  replaces your client.
+- **Tenants.** Add `"partition_key": "acme"` to each item, and every verdict,
+  cost and recovery command can be sliced by `--tenant acme`.
+- **Per-tenant limits.** `@agent(concurrency_per_key=2, rate_limit="30/min")`.
+- **Schedules and webhooks.** `@papayya.schedule("0 9 * * 1-5")` and
+  `@papayya.trigger(name=..., secret_env=...)` above `@agent`, applied on deploy.
+- **Human feedback.** `papayya.signal("INV-1", agent="invoices", verdict="bad")`
+  from your app turns a customer complaint into a selection you can verify and replay.
+- **Spend.** Tracked per item and per run, priced from your rate card
+  (`papayya rate-card set`). Nothing ever pauses on spend.
+
+## For coding agents
+
+`papayya skill install` writes a skill that teaches Claude Code, Cursor and
+similar tools to adopt and operate Papayya, at the version you have installed.
 
 ## Examples
 
-Runnable starter agents at [github.com/papayya-zero/examples](https://github.com/papayya-zero/examples) — lead enrichment, document extraction, eval harness. Each one clones-and-runs in under 60 seconds.
+Runnable pipelines with real incidents at
+[github.com/papayya-zero/examples](https://github.com/papayya-zero/examples).
 
 ## Requirements
 
-- Python 3.10+
+Python 3.10+. A Papayya install to point at.
 
 ## License
 
