@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
 from urllib import error as urllib_error
+from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 
@@ -692,6 +693,9 @@ class Worker:
         # misconfiguration — the lease handler emits error_category=
         # "no_agent_module" so the failure is loud. ADR-0003 § Worker #5.
         self._bootstrap_mode = agent_module_path is None
+        # Filled by _import_agent_module; empty in bootstrap mode, where a
+        # worker serves whatever bundle each lease names.
+        self._local_agents: list[str] = []
         # v1→v2 cutover: durable-run base for the queued→running flip.
         # The hosted dispatcher_url carries the ``/v1/runtime`` prefix, so
         # the sibling durable surface is ``/v1/durable``. Local-dev
@@ -869,13 +873,27 @@ class Worker:
         if spec is None or spec.loader is None:
             raise RuntimeError(f"cannot build module spec for: {p}")
 
+        from papayya.agent import get_registry
+        before = set(get_registry())
+
         module = importlib.util.module_from_spec(spec)
         # Insert into sys.modules so the @agent decorator's module-level
         # registry write side effect persists across this loader's lifetime.
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
 
-        log.info("imported agent module: %s", p)
+        # The agents this file serves, sent on every lease (plan 77 U4). A
+        # project key leases every item in the project, and a worker running
+        # one developer's file can only run that file's agents. What THIS
+        # import registered, not the whole registry, which is process-global.
+        # Slugs, because that is what a lease names (deploy derives the slug
+        # the same way).
+        self._local_agents = sorted(
+            {name.lower().replace(" ", "-") for name, _v in set(get_registry()) - before}
+        )
+
+        log.info("imported agent module: %s (agents: %s)",
+                 p, ", ".join(self._local_agents) or "none")
 
     # --- versioned bundle loading (ADR-0003 § Worker #2/#3) ----------- #
 
@@ -1803,6 +1821,10 @@ class Worker:
         url = f"{self.dispatcher_url}/lease?worker_id={self.worker_id}"
         if wait > 0:
             url += f"&wait={wait:g}"
+        # Ask only for this file's agents. Today's server ignores the
+        # parameter; the filter is plan 77 U4's server half.
+        if self._local_agents:
+            url += "&agents=" + urllib_parse.quote(",".join(self._local_agents))
         req = urllib_request.Request(url, headers=self._auth_headers())
         # The lease call is the ONE request that is allowed to outlive
         # http_timeout_seconds, and it is safe precisely because it holds

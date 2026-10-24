@@ -1613,6 +1613,97 @@ def _print_apply_result(result, *, api_base_url: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Plan 77 U4 — `papayya worker`: run your agent file on this machine.
+#
+# The queue contract: `celery -A app worker`. Your code, your environment, no
+# bundle and no deploy. It works because an agent with no deployment is leased
+# with no agent_version, and a worker started with --agent-module runs a
+# version-less lease from the file it imported.
+#
+# HIDDEN until the server half lands. A project key leases every item in the
+# project, and a bootstrap pool worker fails a version-less item as
+# no_agent_module — so with a pool running, the pool races this worker for
+# its items. The server half (pool skips version-less items; a project-key
+# lease honours ?agents=) touches the files plan 72 still has uncommitted.
+# ---------------------------------------------------------------------------
+
+@main.command("worker", hidden=True)
+@click.argument("file", required=False, default=None)
+@click.option("--worker-id", default=None, help="Stable id for this worker (default: random).")
+@click.pass_context
+def worker_cmd(ctx: click.Context, file: str | None, worker_id: str | None) -> None:
+    """Run a worker on this machine that executes your agent file.
+
+    \b
+    Usage:
+      papayya worker              # serves the agents in ./agent.py
+      papayya worker pipeline.py  # or name the file
+
+    Registers any agent the file declares that the project doesn't have yet
+    (no bundle is uploaded), then leases that agent's items and runs them
+    here, in this environment. Ctrl-C stops it; an in-flight item finishes
+    first.
+    """
+    if file is None:
+        if Path("agent.py").exists():
+            file = "agent.py"
+        else:
+            click.echo("Error: No agent.py found in current directory. Specify a file:\n"
+                       "  papayya worker my_agents.py", err=True)
+            sys.exit(1)
+
+    scope = _env_scope(ctx.obj)
+    if not scope.api_key:
+        click.echo("Error: No API key found.\n"
+                   "  Run `papayya login`, or set PAPAYYA_API_KEY.", err=True)
+        sys.exit(1)
+    if not scope.project_id:
+        click.echo("Error: No project ID. Run `papayya login` to connect the CLI, "
+                   "or set PAPAYYA_PROJECT_ID.", err=True)
+        sys.exit(1)
+
+    agents = _discover_agents(file)
+    api = APIClient(APIConfig(api_key=scope.api_key, base_url=scope.base_url))
+
+    # AN AGENT WITH A DEPLOYMENT RUNS ITS BUNDLE, NOT THIS FILE. Every item of
+    # a deployed agent is leased with that deployment's version, and a worker
+    # fetches and runs the version a lease names. Serving it from here would
+    # mean editing agent.py and watching the old code run.
+    deployed: list[str] = []
+    for reg in agents:
+        agent_id = _find_or_create_agent(api, scope.project_id, reg)
+        if api.list_deployments(agent_id):
+            deployed.append(reg.name)
+    if deployed:
+        names = ", ".join(deployed)
+        click.echo(
+            f"Error: {names} {'is' if len(deployed) == 1 else 'are'} deployed in this "
+            "project, so its items run the deployed code, not this file.\n"
+            "  Run the worker against a project where it isn't deployed:\n"
+            "    papayya --env <dev-env> worker",
+            err=True,
+        )
+        sys.exit(1)
+
+    dispatcher = scope.base_url.rstrip("/") + "/v1/runtime"
+    argv = [sys.executable, "-m", "papayya.runtime",
+            "--agent-module", str(Path(file).resolve()),
+            "--dispatcher", dispatcher]
+    if worker_id:
+        argv += ["--worker-id", worker_id]
+
+    click.echo(f"Worker for {', '.join(a.name for a in agents)} on {scope.base_url}")
+    click.echo("  Submit with `papayya run <agent> ...` or `papayya runs submit`. Ctrl-C stops it.")
+    sys.stdout.flush()
+
+    # The key goes in the environment, never argv: the worker re-execs itself
+    # with it stripped from both before importing your file (plan 60 S1c).
+    env = dict(os.environ)
+    env["PAPAYYA_API_KEY"] = scope.api_key
+    os.execvpe(argv[0], argv, env)
+
+
+# ---------------------------------------------------------------------------
 # Plan 76 — four recovery verbs: triage, verify, replay, dismiss.
 #
 # Nine verbs reached four intents, and the right "run it again" verb depended
