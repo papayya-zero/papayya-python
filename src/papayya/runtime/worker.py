@@ -1800,6 +1800,25 @@ class Worker:
             return {}
         return {"X-Api-Key": self._api_key}
 
+    def _run_lane_headers(self) -> dict[str, str]:
+        """Credential for the worker's own writes to /v1/runtime/runs/{id}.
+
+        The run lane takes the platform key or the run token minted with the
+        lease, and nothing else. A pool worker holds the platform key, so it
+        keeps using it (a long item outlives the token's hour). A file worker
+        (`papayya worker`, plan 77 U4) holds a project key, which that lane
+        refuses with 403 — so the run's status never left `queued` and
+        `papayya run` waited forever, found by driving it. It uses the run
+        token, the same credential the item's own checkpoint writes carry.
+        """
+        if not self._bootstrap_mode:
+            from papayya.agent import current_run_token
+
+            token = current_run_token()
+            if token:
+                return {"X-Api-Key": token}
+        return self._auth_headers()
+
     def _poll_lease(self) -> tuple[str, Lease | None]:
         """Poll the dispatcher for one lease.
 
@@ -2021,7 +2040,7 @@ class Worker:
         req = urllib_request.Request(
             f"{self.dispatcher_url}/runs/{run_id}",
             data=data,
-            headers={"Content-Type": "application/json", **self._auth_headers()},
+            headers={"Content-Type": "application/json", **self._run_lane_headers()},
             method="PATCH",
         )
         try:
@@ -2078,7 +2097,7 @@ class Worker:
         req = urllib_request.Request(
             f"{self.dispatcher_url}/runs/{run_id}",
             data=data,
-            headers={"Content-Type": "application/json", **self._auth_headers()},
+            headers={"Content-Type": "application/json", **self._run_lane_headers()},
             method="PATCH",
         )
         try:
@@ -2306,26 +2325,31 @@ class Worker:
                         "failed   %s item=%s duration=%dms category=no_agent_module",
                         short, lease.item_id, duration_ms,
                     )
+                    error = (
+                        "bootstrap worker received lease without "
+                        "agent_version (LocalDispatcher misconfigured "
+                        "against hosted worker?)"
+                    )
                     self._report_complete(
-                        lease.lease_id,
-                        status="failed",
-                        error=(
-                            "bootstrap worker received lease without "
-                            "agent_version (LocalDispatcher misconfigured "
-                            "against hosted worker?)"
-                        ),
+                        lease.lease_id, status="failed", error=error,
                         error_category="no_agent_module",
                     )
+                    # /complete ends the LEASE; the run is a separate row, and
+                    # without this it read `running` forever. Driving plan 77
+                    # U4 found it: 19 items a pool worker failed this way sat
+                    # at "19 running". The executor path already did this.
+                    if run_id:
+                        self._mark_run_terminal(run_id, "failed", error=error,
+                                                error_category="no_agent_module")
                     return
                 log.warning(
                     "failed   %s item=%s duration=%dms unknown-agent=%s version=%s",
                     short, lease.item_id, duration_ms, lease.agent, lease.agent_version,
                 )
-                self._report_complete(
-                    lease.lease_id,
-                    status="failed",
-                    error=f"unknown agent: {lease.agent} (version={lease.agent_version})",
-                )
+                error = f"unknown agent: {lease.agent} (version={lease.agent_version})"
+                self._report_complete(lease.lease_id, status="failed", error=error)
+                if run_id:
+                    self._mark_run_terminal(run_id, "failed", error=error)
                 return
 
             # Resolve the timeout for this invocation. Per-call payload

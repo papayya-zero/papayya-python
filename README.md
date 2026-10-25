@@ -75,8 +75,10 @@ Give every item your own id (`item_id`): an invoice number, an order id,
 
 ## 3. Find what didn't work, fix it, re-drive only that
 
-Four commands. Each takes one item id or a selection (`--agent`, `--tenant`,
-`--outcome`, `--since`, `--until`, `--submission`).
+Four commands. `verify`, `replay` and `dismiss` take one item id or a
+selection (`--agent`, `--tenant`, `--outcome`, `--since`, `--until`,
+`--submission`). `triage` lists everything that needs attention, narrowed by
+`--tenant` or `--like <id>`.
 
 | Command | Queue equivalent | What it does |
 |---|---|---|

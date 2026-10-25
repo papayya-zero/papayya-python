@@ -173,3 +173,59 @@ def test_worker_is_hidden_until_the_server_half_lands():
     result = CliRunner().invoke(cli_module.main, ["--help"])
 
     assert " worker " not in result.output
+
+
+# --- found by driving it (2026-10-25) ----------------------------------------- #
+
+def _file_worker(tmp_path) -> Worker:
+    path = tmp_path / "agent.py"
+    path.write_text(AGENT_FILE)
+    return Worker(dispatcher_url="http://cp:8090/v1/runtime", store_path=":memory:",
+                  agent_module_path=str(path), worker_id="w-test", api_key="cpk_project")
+
+
+def test_a_file_worker_marks_its_run_with_the_run_token(tmp_path):
+    """The run lane refuses a project key with 403, so the run's status never
+    left `queued` and `papayya run` waited forever. The run token is accepted."""
+    from papayya.agent import reset_bootstrap_run_token, set_bootstrap_run_token
+
+    w = _file_worker(tmp_path)
+    tok = set_bootstrap_run_token("rt_for_this_run")
+    try:
+        assert w._run_lane_headers() == {"X-Api-Key": "rt_for_this_run"}
+    finally:
+        reset_bootstrap_run_token(tok)
+
+
+def test_a_pool_worker_keeps_the_platform_key_on_the_run_lane():
+    """A long item outlives the token's hour; the pool's key does not expire."""
+    from papayya.agent import reset_bootstrap_run_token, set_bootstrap_run_token
+
+    w = Worker(dispatcher_url="http://cp:8090/v1/runtime", store_path=":memory:",
+               agent_module_path=None, worker_id="w-test", api_key="platform-key")
+    tok = set_bootstrap_run_token("rt_for_this_run")
+    try:
+        assert w._run_lane_headers() == {"X-Api-Key": "platform-key"}
+    finally:
+        reset_bootstrap_run_token(tok)
+
+
+def test_a_pool_worker_that_cannot_run_an_item_marks_the_run_failed(monkeypatch):
+    """The lease was completed `failed` but the run row was never moved, so 19
+    items a pool worker refused read `19 running` forever."""
+    from papayya.runtime.worker import Lease
+
+    w = Worker(dispatcher_url="http://cp:8090/v1/runtime", store_path=":memory:",
+               agent_module_path=None, worker_id="w-test", api_key="platform-key",
+               executor_reuse="off")
+    terminal: list[tuple] = []
+    monkeypatch.setattr(w, "_report_complete", lambda *a, **k: None)
+    monkeypatch.setattr(w, "_mark_run_running", lambda run_id: None)
+    monkeypatch.setattr(w, "_mark_run_terminal",
+                        lambda run_id, status, *a, **k: terminal.append((run_id, status, k)))
+
+    w._handle_lease(Lease(lease_id="l-1", agent="not-in-this-pool", item_id="R-1",
+                          payload={"run_id": "run-1"}, agent_version=None))
+
+    assert terminal == [("run-1", "failed", {"error": terminal[0][2]["error"],
+                                             "error_category": "no_agent_module"})]
