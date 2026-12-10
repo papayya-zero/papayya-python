@@ -743,7 +743,7 @@ def _require_project_id(scope: _EnvScope) -> str:
               help="Override the current env (defaults to envs.current_env in ~/.papayya/config.json)")
 @click.pass_context
 def main(ctx: click.Context, api_key: str | None, base_url: str, env: str | None) -> None:
-    """Papayya — durable background jobs for AI agents."""
+    """Papayya: a task queue for AI pipelines."""
     ctx.ensure_object(dict)
     ctx.obj["api_key"] = api_key
     ctx.obj["base_url"] = base_url

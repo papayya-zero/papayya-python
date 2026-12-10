@@ -1,4 +1,4 @@
-"""Papayya — Durable background jobs for AI agents."""
+"""Papayya: a task queue for AI pipelines."""
 
 from papayya.agent import Agent, agent, get_registry, get_agent
 from papayya.papayya import Papayya

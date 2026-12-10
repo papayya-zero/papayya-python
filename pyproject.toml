@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "papayya"
 version = "0.3.0"
-description = "Durable execution and per-item observability for periodic LLM jobs"
+description = "A task queue for AI pipelines"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -89,10 +89,17 @@ markers = ["slow: takes seconds of real wall-clock time by design"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/papayya"]
+# Pinned: hatchling 1.33 writes Metadata-Version 2.5 by default, which the
+# twine in this venv (6.2.0) refuses to upload. Nothing here needs 2.5.
+core-metadata-version = "2.4"
 
 [tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 exclude = [
     "uv.lock",
+    # papayya-wizard is its own package with its own pyproject; it must not
+    # ride along inside the papayya sdist.
+    "wizard/",
     "examples/enrich_companies.py",
     "DESIGN_PARTNERS.md",
     ".papayya-test/",

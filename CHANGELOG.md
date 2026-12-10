@@ -2,7 +2,11 @@
 
 All notable changes to the `papayya` Python package.
 
-## Unreleased
+## 0.3.0 — 2026-12-10
+
+The first release on PyPI since 0.2.0. It carries everything from here down to
+0.2.0: the 2026-07-09 cut of 0.3.0 and 0.2.1 were versioned in this file and
+never uploaded. The PyPI summary now reads "A task queue for AI pipelines".
 
 **Budgets are not part of Papayya's mechanics (plan 72; replaces plan 71's
 unreleased run budget).** Spend is tracked and shown per item and per run;
@@ -81,7 +85,7 @@ poll/stream/callback for the result:
   the id under, so `resp["run_id"]` can be handed straight to `.get()` /
   `.steps()` / `.stream()`.
 
-## 0.3.0 — 2026-07-09
+## 0.3.0, cut 2026-07-09 (not uploaded; shipped in the release above)
 
 Two things ship together in 0.3.0: everything that landed since 0.2.1
 (the ambient adoption tier and the coherence core — the silent-failure
@@ -242,7 +246,7 @@ These names persist with NEW semantics — they could not be aliased:
   shape (plus new-name fields where non-colliding) for one release; the
   UI-facing rename lands with the dev-dashboard pass.
 
-## 0.2.1 — 2026-05-14
+## 0.2.1 — 2026-05-14 (not uploaded; shipped in 0.3.0)
 
 ### Documentation
 
